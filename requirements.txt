@@ -1,4 +1,4 @@
-# Runtime dependencies (Python 3.10+). The upper bounds keep an install or a deploy from
+# Runtime dependencies (Python 3.11+). The upper bounds keep an install or a deploy from
 # silently picking up a release line newer than the one this was tested on.
 fastapi>=0.115,<0.169
 uvicorn[standard]>=0.30,<0.59

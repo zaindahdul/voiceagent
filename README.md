@@ -21,7 +21,7 @@ handling and nudging.
 
 ## Run it
 
-Python 3.10+ and Chrome or Edge.
+Python 3.11+ (built and tested on 3.13) and Chrome or Edge.
 
 ```bash
 python -m venv .venv
@@ -35,63 +35,23 @@ The page opens in your browser at <http://localhost:8000>. Pick an engine, press
 **Start call**, and talk. Headphones give the cleanest interruptions; open speakers
 work too.
 
-`python -m receptionist` works from any Python: if the one on your PATH does not
-have the packages (a common slip on Windows, where the virtual environment is easy
-to forget to activate), it starts itself again with the project's `.venv`. If
-something else already holds port 8000 it says so; use `--port 8001`. Pass
-`--no-browser` to stop it opening the page.
-
 Keys, in `.env`:
 
 - GPT-Live needs `OPENAI_API_KEY` (a project with access to `gpt-live-1.1`).
 - Cascade needs `ELEVENLABS_API_KEY` and Claude credentials. For Claude, either run
   `ant auth login` once (browser sign-in, no key to manage) or set `ANTHROPIC_API_KEY`.
 
-The page shows which engines are ready and what is missing. No keys at all?
-`python -m receptionist --mock` runs the cascade engine with simulated providers
-(you hear beeps), which is enough to see the turn-taking work.
-
-### Or host it as a link (Vercel)
-
-So someone can try it with one click and no setup. The repo deploys as it is:
-Vercel installs `requirements.txt`, finds the app through `main.py`, and serves the
-page and the call WebSocket from a single function.
-
-1. Import the GitHub repo at <https://vercel.com/new> (it is detected as FastAPI).
-2. Before the first deploy, add these environment variables:
-   - `OPENAI_API_KEY`, `ELEVENLABS_API_KEY` and `ANTHROPIC_API_KEY`. Claude needs a
-     real key here; the `ant auth login` sign-in only exists on your own machine.
-   - `ACCESS_CODE`: a long random string, at least 12 characters, for example from
-     `python -c "import secrets; print(secrets.token_urlsafe(24))"`. The server holds
-     your keys, so a hosted server refuses to open without one.
-3. Deploy, then share `https://<project>.vercel.app/?code=<ACCESS_CODE>`. Use the
-   project's production domain; the longer per-deployment addresses sit behind a
-   Vercel login.
-
-The link opens the test page directly and remembers that browser for 30 days. The
-bare address asks for the code instead.
-
-Anyone holding the link can place calls on your keys, so treat it like a password:
-set a spending limit on each provider key, and when the review is over delete the
-deployment or change `ACCESS_CODE` (which signs every browser out).
-
-What differs from running it locally:
-
-- **Calls end after 4.5 minutes**, with a warning at 30 seconds and a note saying
-  why. Vercel closes a connection at 5 minutes on the Hobby plan and would otherwise
-  cut the caller off mid-sentence. On Pro, raise `MAX_CALL_SECONDS` together with the
-  function's `maxDuration` (up to 800 s).
-- **At most three calls run at once** (`MAX_CONCURRENT_CALLS`); a fourth is told the
-  demo is busy.
-- **The schedule is kept in memory**, so it returns to its starting state once the
-  server has been idle for a while, as it does on a local restart.
-- **Call logs are not kept.** They go to the function's temporary directory.
+The page shows which engines are ready and what is missing. If something else
+already holds port 8000 the launcher says so; use `--port 8001`. It also restarts
+itself with the project's `.venv` when run from a Python that lacks the packages,
+and `--no-browser` stops it opening the page.
 
 **Things to try:** interrupt her mid-sentence; change your mind halfway through
 booking; give a wrong date of birth; say "hold on, let me check my calendar" and go
-quiet; go quiet without warning; ask for medical advice; press **Make next booking
-collide** and then accept a time. The right-hand column shows every tool call and
-the live schedule, and the left shows the response time for each turn.
+quiet; go quiet without warning; ask for medical advice; press **Collide next
+booking** and then accept a time. Lookups and bookings appear in the conversation
+as they happen, and the side column shows the patients you can play, the live
+schedule, and the response time for each turn.
 
 ## How it fits together
 
@@ -201,13 +161,11 @@ This is the part GPT-Live gives you for free and a cascade has to earn.
 - **Not done:** telephony, persistence (the EHR resets on restart), multi-language,
   and an audio-level benchmark that replays recorded callers through both engines.
 
-## Tests and checks
+## Tests
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                               # 87 tests, no keys or network needed
-python evals/browser_check.py        # the test page in headless Chromium (pip install playwright && playwright install chromium)
-python evals/scenarios.py            # nine difficult callers against the real model (needs Claude credentials)
+pytest                               # 92 tests, no keys or network needed
 ```
 
 The turn-taking tests (`tests/test_cascade.py`) drive the engine with fake
@@ -219,6 +177,24 @@ OpenAI client.
 Every call writes `logs/calls/<id>.jsonl` (every event, with timings) and a
 readable `<id>.txt` transcript.
 
+## Extras
+
+None of this is needed to run it or talk to it.
+
+- **No keys to hand.** `python -m receptionist --mock` runs the cascade engine with
+  stand-in providers (beeps instead of a voice). The tests use the same stand-ins,
+  and `python evals/browser_check.py` drives the page with them in headless Chromium
+  (`pip install playwright && playwright install chromium`).
+- **Scripted difficult callers.** `python evals/scenarios.py` runs the nine callers
+  mentioned above, in text, against the real model (needs Claude credentials).
+- **Hosting it as a link.** The repo also deploys to Vercel as it is, with `main.py`
+  as the entry point. A hosted server needs the provider keys and an `ACCESS_CODE`
+  of at least 12 characters as environment variables and refuses to open without
+  the code; the link to share is `https://<project>.vercel.app/?code=<ACCESS_CODE>`.
+  Anyone holding that link can place calls on those keys, so treat it like a
+  password. Hosted calls end after 4.5 minutes (`MAX_CALL_SECONDS`), at most three
+  run at once (`MAX_CONCURRENT_CALLS`), and the schedule and call logs are not kept.
+
 ## Layout
 
 ```
@@ -226,7 +202,7 @@ receptionist/
   server.py  calls.py  config.py  prompts.py  tools.py  history.py  text.py
   engines/   live.py  cascade.py  brain.py  stt.py  tts.py  mock.py
   ehr/       store.py
-web/         index.html  gate.html  app.js  audio.js  style.css  worklets/
+web/         index.html  app.js  audio.js  style.css  worklets/  (+ gate.html, setup.html when hosted)
 main.py      entry point Vercel imports (turns on the hosted defaults)
 tests/       evals/
 ```
