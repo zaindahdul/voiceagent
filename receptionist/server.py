@@ -15,12 +15,16 @@ import asyncio
 import hashlib
 import hmac
 import json
+import re
+import time
 from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import HTTPConnection
 
 from .calls import AppState, CallSession, ClientChannel
@@ -38,6 +42,27 @@ ENGINES = {
 ACCESS_COOKIE = "receptionist_access"
 ACCESS_COOKIE_MAX_AGE = 30 * 24 * 3600
 
+# Limits on what a browser may send over the call socket. The page stays far inside
+# them; they are there so a hand-written client cannot inflate cost or memory.
+MAX_START_CHARS = 128_000  # the first message carries a WebRTC offer (a few thousand characters)
+MAX_TEXT_CHARS = 16_000
+MAX_AUDIO_FRAME_BYTES = 32_000  # the page sends 40 ms frames of 1,280 bytes
+AUDIO_BYTES_PER_SECOND = 32_000  # 16 kHz, 16-bit, mono
+CALLER_PHONE = re.compile(r"[0-9()+\-. ]{7,20}")
+# After the hang-up at the call limit, how long the engine gets before the call is torn down.
+HANGUP_GRACE_S = 8.0
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")  # values of HOST that mean "this machine only"
+LOCAL_NAMES = ("localhost", "127.0.0.1")  # the names a browser uses to reach such a server
+
+# Sent with every HTTP response. The page loads nothing from other sites and has no
+# reason to be framed, so these only close doors that were never meant to be open.
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'",
+}
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
@@ -45,6 +70,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     state = AppState(settings=settings, ehr=ehr, registry=ToolRegistry(ehr, latency_ms=settings.ehr_latency_ms))
 
     app = FastAPI(title="AI receptionist", docs_url=None, redoc_url=None, openapi_url=None)
+    if _local_only(settings):
+        # A local server is only ever reached as localhost. Refusing any other Host header
+        # stops a web page from reaching it under a name of its own (DNS rebinding) and
+        # reading the API; _same_origin does the same for the call socket.
+        app.add_middleware(_LocalHostOnly, allowed_hosts=list(LOCAL_NAMES))
+    app.add_middleware(_SecurityHeaders)
     app.state.voice = state
 
     def require_access(request: Request) -> None:
@@ -55,6 +86,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/")
     async def index(request: Request, code: str | None = None) -> Response:
+        if settings.access_problem:
+            # Hosted without a usable access code: say what to fix instead of serving the bench.
+            return FileResponse(WEB_DIR / "setup.html", status_code=503, headers={"Cache-Control": "no-store"})
         if settings.access_code and code is not None:
             if hmac.compare_digest(code.strip().encode(), settings.access_code.encode()):
                 # Remember this browser, and take the code back out of the address bar.
@@ -114,14 +148,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.websocket("/ws/call")
     async def call_socket(ws: WebSocket) -> None:
-        if not _same_origin(ws) or not _has_access(ws, settings):
+        if not _same_origin(ws, settings) or not _has_access(ws, settings):
             await ws.close(code=1008)
             return
         await ws.accept()
         channel = ClientChannel(ws)
         try:
-            start = json.loads(await asyncio.wait_for(ws.receive_text(), timeout=15))
+            raw = await asyncio.wait_for(ws.receive_text(), timeout=15)
+            start = json.loads(raw) if len(raw) <= MAX_START_CHARS else None
         except Exception:
+            start = None
+        if not isinstance(start, dict):
             await ws.close(code=1003)
             return
         engine = str(start.get("engine") or "")
@@ -134,18 +171,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await channel.send("error", message=f"{ENGINES[engine]} needs {' and '.join(status['missing'])} in {settings.keys_location}.")
             await ws.close()
             return
+        if 0 < settings.max_concurrent_calls <= len(state.calls):
+            await channel.send("error", message="The demo is busy with other calls right now. Try again in a minute.")
+            await ws.close()
+            return
 
-        call = _make_call(state, channel, engine, start.get("caller_phone") or None)
+        call = _make_call(state, channel, engine, _caller_phone(start.get("caller_phone")))
         state.calls[call.call_id] = call
         runner = asyncio.ensure_future(call.run(start))
         reader = asyncio.ensure_future(_pump_client(ws, call))
         tasks = [reader, runner]
         if settings.max_call_seconds > 0:
+            # Returns only if the call is still up some seconds after its limit.
             tasks.append(asyncio.ensure_future(_enforce_time_limit(call, settings.max_call_seconds)))
         try:
-            await asyncio.wait({runner, reader}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(set(tasks), return_when=asyncio.FIRST_COMPLETED)
             if not runner.done():
-                # The browser went away: hang up and give the engine a moment to finish cleanly.
+                # The browser went away, or the call outlived its limit: hang up and give
+                # the engine a moment to finish cleanly before it is cancelled.
                 try:
                     await call.on_client_json({"type": "hangup"})
                     await asyncio.wait_for(asyncio.shield(runner), timeout=6)
@@ -158,7 +201,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await asyncio.gather(*tasks, return_exceptions=True)
             state.calls.pop(call.call_id, None)
             try:
-                await ws.close()
+                await asyncio.wait_for(ws.close(), timeout=5)  # a stalled browser must not hold the handler
             except Exception:
                 pass
 
@@ -176,18 +219,47 @@ def _make_call(state: AppState, channel: ClientChannel, engine: str, caller_phon
     return LiveCall(state, channel, caller_phone, backend="claude" if engine == "live-claude" else "responses")
 
 
+class _Budget:
+    """A token bucket: `rate` units a second, with room for a burst."""
+
+    def __init__(self, rate: float, burst: float) -> None:
+        self.rate, self.capacity, self.level, self.at = rate, burst, burst, time.monotonic()
+
+    def take(self, amount: float = 1.0) -> bool:
+        now = time.monotonic()
+        self.level = min(self.capacity, self.level + (now - self.at) * self.rate)
+        self.at = now
+        if amount > self.level:
+            return False
+        self.level -= amount
+        return True
+
+
+def _caller_phone(value: Any) -> str | None:
+    """The simulated caller ID. It is quoted in the model's instructions, so only a phone number may pass."""
+    return value if isinstance(value, str) and CALLER_PHONE.fullmatch(value) else None
+
+
 async def _pump_client(ws: WebSocket, call: CallSession) -> None:
-    """Forward everything the browser sends to the call until it disconnects."""
+    """Forward what the browser sends to the call until it disconnects.
+
+    Anything outside what the page itself would send is dropped: oversized frames,
+    audio arriving faster than a microphone produces it (it is billed by the second
+    upstream), and floods of messages.
+    """
+    audio = _Budget(rate=AUDIO_BYTES_PER_SECOND * 1.5, burst=AUDIO_BYTES_PER_SECOND * 3)
+    messages = _Budget(rate=100, burst=300)
     while True:
         message = await ws.receive()
         if message.get("type") == "websocket.disconnect":
             return
         data = message.get("bytes")
         if data is not None:
-            await call.on_client_audio(data)
+            if len(data) <= MAX_AUDIO_FRAME_BYTES and audio.take(len(data)):
+                await call.on_client_audio(data)
             continue
         text = message.get("text")
-        if text:
+        if text and len(text) <= MAX_TEXT_CHARS and messages.take():
             try:
                 payload = json.loads(text)
             except ValueError:
@@ -223,6 +295,9 @@ async def _enforce_time_limit(call: CallSession, seconds: int) -> None:
         await asyncio.sleep(warning)
     await call.emit("notice", message=f"This demo ends each call after {_duration(seconds)}. Start another call to carry on.")
     await call.on_client_json({"type": "hangup", "reason": "demo time limit"})
+    # Normally the call ends here and this task is cancelled. If the engine has not let
+    # go by the end of the grace period, returning tells the socket handler to tear it down.
+    await asyncio.sleep(HANGUP_GRACE_S)
 
 
 def _duration(seconds: int) -> str:
@@ -238,10 +313,35 @@ def _access_token(code: str) -> str:
 
 def _has_access(conn: HTTPConnection, settings: Settings) -> bool:
     """True when no access code is configured, or this browser has already presented it."""
+    if settings.access_problem:
+        return False
     if not settings.access_code:
         return True
     presented = conn.cookies.get(ACCESS_COOKIE, "")
     return hmac.compare_digest(presented.encode(), _access_token(settings.access_code).encode())
+
+
+class _SecurityHeaders:
+    """Adds SECURITY_HEADERS to every HTTP response, and keeps API answers out of any cache."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in SECURITY_HEADERS.items():
+                    headers.setdefault(name, value)
+                if scope["path"].startswith("/api/"):
+                    headers.setdefault("Cache-Control", "no-store")
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 def _is_https(request: Request) -> bool:
@@ -249,14 +349,34 @@ def _is_https(request: Request) -> bool:
     return request.url.scheme == "https" or forwarded == "https"
 
 
-def _same_origin(ws: WebSocket) -> bool:
+def _local_only(settings: Settings) -> bool:
+    """A server run on the developer's own machine, bound to it alone."""
+    return not settings.hosted and settings.host in LOOPBACK_HOSTS
+
+
+class _LocalHostOnly(TrustedHostMiddleware):
+    """The Host check for plain HTTP requests (the call socket is checked in _same_origin)."""
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            await super().__call__(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
+
+
+def _same_origin(ws: WebSocket, settings: Settings) -> bool:
     """Only pages served by this server may open a call (it holds the API keys)."""
     origin = ws.headers.get("origin")
     if not origin:
-        return True  # non-browser clients (tests, scripts) send no Origin
+        return True  # non-browser clients (tests, scripts) send no Origin; browsers always do
+    page = urlparse(origin)
+    if _local_only(settings):
+        # Matching Origin to Host is not enough here: a page that rebinds its own name to
+        # 127.0.0.1 sends both as that name. The page must really be called localhost.
+        return page.hostname in LOCAL_NAMES and page.netloc == ws.headers.get("host")
     # Behind a host's proxy the public name can arrive as X-Forwarded-Host.
     served_as = {ws.headers.get("host"), ws.headers.get("x-forwarded-host")} - {None}
-    return urlparse(origin).netloc in served_as
+    return page.netloc in served_as
 
 
 app = create_app()

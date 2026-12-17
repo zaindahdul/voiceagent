@@ -1,8 +1,9 @@
-# Runtime dependencies (Python 3.10+)
-fastapi>=0.115
-uvicorn[standard]>=0.30
-websockets>=13
-python-dotenv>=1.0
+# Runtime dependencies (Python 3.10+). The upper bounds keep an install or a deploy from
+# silently picking up a release line newer than the one this was tested on.
+fastapi>=0.115,<0.169
+uvicorn[standard]>=0.30,<0.59
+websockets>=13,<18
+python-dotenv>=1.0,<2
 tzdata>=2024.1            # IANA time zones for Windows
-openai>=3.72              # GPT-Live sessions + sideband control connection
-anthropic>=2.22           # Claude brain for the cascade engine
+openai>=3.72,<4           # GPT-Live sessions + sideband control connection
+anthropic>=2.22,<3        # Claude brain for the cascade engine

@@ -54,8 +54,9 @@ page and the call WebSocket from a single function.
 2. Before the first deploy, add these environment variables:
    - `OPENAI_API_KEY`, `ELEVENLABS_API_KEY` and `ANTHROPIC_API_KEY`. Claude needs a
      real key here; the `ant auth login` sign-in only exists on your own machine.
-   - `ACCESS_CODE`: any long, hard-to-guess string. The server holds your keys, so
-     without it anyone who finds the address can place calls on them.
+   - `ACCESS_CODE`: a long random string, at least 12 characters, for example from
+     `python -c "import secrets; print(secrets.token_urlsafe(24))"`. The server holds
+     your keys, so a hosted server refuses to open without one.
 3. Deploy, then share `https://<project>.vercel.app/?code=<ACCESS_CODE>`. Use the
    project's production domain; the longer per-deployment addresses sit behind a
    Vercel login.
@@ -63,12 +64,18 @@ page and the call WebSocket from a single function.
 The link opens the test page directly and remembers that browser for 30 days. The
 bare address asks for the code instead.
 
+Anyone holding the link can place calls on your keys, so treat it like a password:
+set a spending limit on each provider key, and when the review is over delete the
+deployment or change `ACCESS_CODE` (which signs every browser out).
+
 What differs from running it locally:
 
 - **Calls end after 4.5 minutes**, with a warning at 30 seconds and a note saying
   why. Vercel closes a connection at 5 minutes on the Hobby plan and would otherwise
   cut the caller off mid-sentence. On Pro, raise `MAX_CALL_SECONDS` together with the
   function's `maxDuration` (up to 800 s).
+- **At most three calls run at once** (`MAX_CONCURRENT_CALLS`); a fourth is told the
+  demo is busy.
 - **The schedule is kept in memory**, so it returns to its starting state once the
   server has been idle for a while, as it does on a local restart.
 - **Call logs are not kept.** They go to the function's temporary directory.
@@ -191,7 +198,7 @@ This is the part GPT-Live gives you for free and a cascade has to earn.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                               # 72 tests, no keys or network needed
+pytest                               # 87 tests, no keys or network needed
 python evals/browser_check.py        # the test page in headless Chromium (pip install playwright && playwright install chromium)
 python evals/scenarios.py            # nine difficult callers against the real model (needs Claude credentials)
 ```

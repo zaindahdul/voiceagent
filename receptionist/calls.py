@@ -21,30 +21,36 @@ from .tools import CallContext, ToolOutcome, ToolRegistry
 
 
 class ClientChannel:
-    """The app WebSocket to the browser. Sends are serialized and never raise."""
+    """The app WebSocket to the browser. Sends are serialized, bounded in time, and never raise.
 
-    def __init__(self, websocket: Any) -> None:
+    A browser that stops reading its socket would otherwise park every later send
+    (and whatever was waiting on it, such as the hang-up at the call limit) forever.
+    After one send times out the channel is treated as gone.
+    """
+
+    def __init__(self, websocket: Any, send_timeout: float = 5.0) -> None:
         self._ws = websocket
         self._lock = asyncio.Lock()
+        self._send_timeout = send_timeout
         self.closed = False
 
-    async def send(self, type: str, **fields: Any) -> None:
+    async def _deliver(self, sending: Callable[[], Awaitable[None]]) -> None:
         if self.closed:
             return
         async with self._lock:
+            if self.closed:  # an earlier send timed out while this one waited its turn
+                return
             try:
-                await self._ws.send_text(json.dumps({"type": type, **fields}, ensure_ascii=False))
-            except Exception:
+                await asyncio.wait_for(sending(), self._send_timeout)
+            except Exception:  # includes the timeout
                 self.closed = True
 
+    async def send(self, type: str, **fields: Any) -> None:
+        text = json.dumps({"type": type, **fields}, ensure_ascii=False)
+        await self._deliver(lambda: self._ws.send_text(text))
+
     async def send_bytes(self, data: bytes) -> None:
-        if self.closed:
-            return
-        async with self._lock:
-            try:
-                await self._ws.send_bytes(data)
-            except Exception:
-                self.closed = True
+        await self._deliver(lambda: self._ws.send_bytes(data))
 
 
 class CallLog:
@@ -223,7 +229,7 @@ class CallSession:
         return outcome
 
     def record_latency(self, ms: float) -> None:
-        if 0 < ms < 30000:
+        if 0 < ms < 30000 and len(self.log.latencies) < 2000:  # reported by the browser, so bounded
             self.log.latencies.append(ms)
         self.log.write("latency", ms=ms)
 

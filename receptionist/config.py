@@ -15,6 +15,8 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
+# A hosted server holds paid API keys behind this code, so a guessable one is not accepted.
+MIN_ACCESS_CODE_LENGTH = 12
 
 load_dotenv(ROOT / ".env")
 
@@ -92,6 +94,8 @@ class Settings:
     # close a connection at a fixed age (300 s on Vercel's Hobby plan), which would
     # otherwise cut the caller off mid-sentence with no explanation.
     max_call_seconds: int = field(default_factory=lambda: _int("MAX_CALL_SECONDS", 270 if _hosted() else 0))
+    # Most calls allowed at once (0 = no limit). Bounds how fast a leaked link could run up a bill.
+    max_concurrent_calls: int = field(default_factory=lambda: _int("MAX_CONCURRENT_CALLS", 3 if _hosted() else 0))
 
     # --- credentials ----------------------------------------------------
     openai_api_key: str = field(default_factory=lambda: _str("OPENAI_API_KEY"))
@@ -156,6 +160,19 @@ class Settings:
     ehr_latency_ms: int = field(default_factory=lambda: _int("EHR_LATENCY_MS", 0))
 
     # ------------------------------------------------------------------
+    @property
+    def access_problem(self) -> str:
+        """Why a hosted server must stay shut, or "" when it may open.
+
+        Hosted without a usable ACCESS_CODE would let anyone who finds the address
+        place calls on the owner's keys, so that case is refused rather than served.
+        """
+        if not self.hosted or len(self.access_code) >= MIN_ACCESS_CODE_LENGTH:
+            return ""
+        if not self.access_code:
+            return "ACCESS_CODE is not set"
+        return f"ACCESS_CODE is shorter than {MIN_ACCESS_CODE_LENGTH} characters"
+
     @property
     def keys_location(self) -> str:
         """Where a missing API key should be added, for messages shown on the page."""

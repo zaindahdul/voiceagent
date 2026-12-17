@@ -302,6 +302,15 @@ class EHR:
 
     # -- seed data ---------------------------------------------------------
     def reset(self) -> None:
+        """Back to the starting records. The seeded IDs are the same every time, but an ID
+        issued before the reset is never issued again: a call still in progress may hold
+        one as a verified patient, and it must not come to mean somebody else."""
+        floor = (self._next_patient, self._next_appointment)
+        self._load_starting_records()
+        self._next_patient = max(self._next_patient, floor[0])
+        self._next_appointment = max(self._next_appointment, floor[1])
+
+    def _load_starting_records(self) -> None:
         self.patients.clear()
         self.appointments.clear()
         self.messages.clear()

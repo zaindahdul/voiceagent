@@ -32,7 +32,7 @@ def settings(tmp_path) -> Settings:
     s.log_dir = tmp_path / "calls"
     s.openai_api_key = s.elevenlabs_api_key = ""
     # Whatever the developer's own .env says about hosting, tests start from the local defaults.
-    s.hosted, s.access_code, s.max_call_seconds = False, "", 0
+    s.hosted, s.access_code, s.max_call_seconds, s.max_concurrent_calls = False, "", 0, 0
     # Short fuses so turn-taking tests run in milliseconds.
     s.nudge_first_s, s.nudge_second_s, s.nudge_final_s, s.nudge_patient_s = 0.25, 0.25, 0.25, 1.0
     s.hold_max_ms, s.hold_after_speech_end_ms = 250, 120

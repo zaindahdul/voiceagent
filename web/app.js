@@ -234,6 +234,22 @@ function describeMetric(m) {
   return parts.join("; ");
 }
 
+// Why the microphone could not be opened, in words the caller can act on.
+function describeMicError(error) {
+  const name = (error && error.name) || "";
+  if (!navigator.mediaDevices) return "The microphone is only available on an https or localhost address.";
+  if (name === "NotAllowedError" || name === "SecurityError") {
+    return "Microphone access is needed to place a call. Allow it for this site in the browser and try again.";
+  }
+  if (name === "NotFoundError" || name === "OverconstrainedError") {
+    return "No microphone was found. Connect one, or choose one in the browser's site settings, and try again.";
+  }
+  if (name === "NotReadableError" || name === "AbortError") {
+    return "The microphone could not be started. Another app may be using it: close that app and try again.";
+  }
+  return "The microphone could not be opened (" + (name || "unknown error") + "). Try Chrome or Edge with a working microphone.";
+}
+
 // ---------------------------------------------------------------------------
 // A call
 // ---------------------------------------------------------------------------
@@ -261,7 +277,11 @@ class Call {
 
   async start() {
     setStatus("connecting", "Connecting\u2026");
-    this.mic = await openMicrophone();
+    try {
+      this.mic = await openMicrophone();
+    } catch (error) {
+      throw new Error(describeMicError(error));
+    }
     this.ctx = await createInputContext();
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     this.ws = new WebSocket(scheme + "://" + location.host + "/ws/call");
@@ -548,8 +568,7 @@ $("call").addEventListener("click", async () => {
   try {
     await call.start();
   } catch (error) {
-    const denied = error && (error.name === "NotAllowedError" || error.name === "NotFoundError");
-    banner(denied ? "Microphone access is needed to place a call. Allow it in the browser and try again." : String(error.message || error), "error");
+    banner(String((error && error.message) || error), "error");
     if (call) call.stop("could not start");
   }
 });

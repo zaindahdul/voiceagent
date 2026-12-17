@@ -115,6 +115,11 @@ async def test_session_is_configured_for_voice_plus_delegated_backend(app, chann
         session = h.openai.created["session"]
         assert h.openai.created["transport"] == {"type": "webrtc", "sdp": "OFFER"}
         assert session["model"] == settings.live_model
+        # The browser's data channel may send nothing, and receives only what the page reads.
+        assert session["client"]["data_channel"] == {
+            "allowed_client_events": [],
+            "allowed_server_events": [{"type": "session.started"}, {"type": "error"}],
+        }
         assert "Delegation policy:" in session["instructions"] and "Interruption policy:" in session["instructions"]
         assert session["input"][0]["role"] == "developer" and "Greet the caller" in session["input"][0]["content"][0]["text"]
         backend = session["delegation"]["responses"]

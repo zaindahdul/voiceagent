@@ -179,3 +179,21 @@ def test_one_definition_renders_for_both_providers(registry):
     assert all(t["input_schema"]["type"] == "object" and t["eager_input_streaming"] is True for t in anthropic_tools)
     changing = {s.name for s in registry.specs() if s.side_effect}
     assert changing == {"register_patient", "book_appointment", "reschedule_appointment", "cancel_appointment", "take_message", "end_call"}
+
+
+def test_a_reset_never_reissues_an_id_from_before_it(ehr):
+    def register(first: str) -> str:
+        return ehr.register_patient(first_name=first, last_name="Okafor", date_of_birth="1990-05-05", phone="(415) 555-0199")["patient"]["patient_id"]
+
+    seeded = sorted(ehr.patients)
+    first = register("Ada")
+    assert first not in seeded
+    ehr.reset()
+    assert sorted(ehr.patients) == seeded, "the starting records keep the same IDs"
+    second = register("Ben")
+    assert second not in seeded and second != first, "a call still holding the old ID must not now see someone else"
+
+
+async def test_a_number_too_large_to_be_a_count_is_refused_not_raised(registry, ctx):
+    outcome = await registry.call("find_open_slots", {"appointment_type": "cleaning", "limit": float("inf")}, ctx)
+    assert outcome.ok is False and outcome.data["error"] == "invalid_arguments"

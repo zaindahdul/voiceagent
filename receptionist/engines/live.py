@@ -135,6 +135,15 @@ class LiveCall(CallSession):
             "input": [live_greeting_item()],
             "audio": {"output": {"voice": s.live_voice}},
             "delegation": delegation,
+            # The browser's WebRTC data channel is untrusted, and by default it may send any
+            # client event, including a session.update that repoints the backend (model,
+            # instructions, tools) on this key. The page only listens, and only to these two.
+            "client": {
+                "data_channel": {
+                    "allowed_client_events": [],
+                    "allowed_server_events": [{"type": "session.started"}, {"type": "error"}],
+                }
+            },
         }
 
     async def run(self, start: dict) -> None:

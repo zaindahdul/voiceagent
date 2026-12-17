@@ -147,7 +147,7 @@ class ToolRegistry:
             if kind == "integer":
                 try:
                     value = int(value)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     raise EHRError("invalid_arguments", f"{key} must be a whole number.") from None
             elif kind == "string":
                 if isinstance(value, (dict, list)):
