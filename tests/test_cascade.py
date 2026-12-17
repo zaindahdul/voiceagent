@@ -318,3 +318,65 @@ async def test_model_failure_is_spoken_not_silent(app, channel, browser):
         await browser.wait_new(start, lambda m: m.get("type") == "caption" and m.get("text", "").strip() == FALLBACK_TROUBLE)
         errors = [m for m in browser.messages[start:] if m.get("type") == "event" and m.get("level") == "error"]
         assert errors and "529" in errors[0]["message"]
+
+
+async def test_the_transcriber_repeating_the_end_of_a_turn_does_not_cancel_the_reply(app, channel, browser):
+    # Seen on real calls: "...tomorrow then. Thanks." is committed, then "Thanks." arrives again.
+    async with Harness(app, channel, browser, echo_script, first_token_delay=0.15) as h:
+        start = browser.mark()
+        await h.stt.emit("committed", "Okay. I'll take the 3:30 tomorrow then. Thanks.")
+        await h.settle(0.03)
+        reply = h.call.active
+        assert reply is not None and not reply.audio_sent
+        await h.stt.emit("partial", "Thanks.")
+        await h.settle()
+        assert h.call.active is reply and not reply.cancelled and h.call.partial == ""
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        assert len(h.brain.calls) == 1, "one turn, answered once"
+        assert h.last_request()[-1] == {"role": "user", "content": "Okay. I'll take the 3:30 tomorrow then. Thanks."}
+
+
+async def test_words_that_cut_in_and_come_to_nothing_still_get_an_answer(app, channel, browser):
+    # Seen on real calls: a phantom word interrupts the reply before it starts, then commits as nothing.
+    async with Harness(app, channel, browser, echo_script, first_token_delay=0.15) as h:
+        start = browser.mark()
+        await h.stt.emit("committed", "I've only got July twelfth.")
+        await h.settle(0.03)
+        await h.stt.emit("partial", "I")
+        await h.settle()
+        assert h.call.active is None and h.call.pending == ["I've only got July twelfth."]
+        await h.stt.emit("committed", "")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        assert h.last_request()[-1] == {"role": "user", "content": "I've only got July twelfth."}
+
+
+async def test_a_queued_turn_is_answered_even_if_no_transcript_ever_follows(app, channel, browser, monkeypatch):
+    from receptionist.engines import cascade
+
+    monkeypatch.setattr(cascade, "PENDING_GRACE_S", 0.1)
+    async with Harness(app, channel, browser, echo_script, first_token_delay=0.15) as h:
+        start = browser.mark()
+        await h.stt.emit("committed", "I'll take the afternoon one.")
+        await h.settle(0.03)
+        await h.stt.emit("partial", "Bye.")  # cuts in, and then the transcriber says nothing more
+        await h.settle()
+        assert h.call.active is None and h.call.pending
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end", timeout=3)
+        assert h.last_request()[-1] == {"role": "user", "content": "I'll take the afternoon one."}
+        assert h.call.partial == "" and not h.call.pending
+
+    # A caller who really is still talking is not answered early.
+    async with Harness(app, channel, browser, echo_script, first_token_delay=0.15) as h:
+        await h.voice("speech_start")
+        await h.stt.emit("committed", "I'd like to book")
+        await h.settle(0.03)
+        await h.stt.emit("partial", "a cleaning")
+        calls = len(h.brain.calls)
+        await h.settle(0.4)  # several grace periods pass while they are still speaking
+        assert h.call.pending and h.call.active is None
+        start = browser.mark()
+        await h.stt.emit("committed", "a cleaning for next week.")
+        await h.voice("speech_end")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        assert h.last_request()[-1] == {"role": "user", "content": "I'd like to book a cleaning for next week."}
+        assert len(h.brain.calls) >= calls

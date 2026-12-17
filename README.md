@@ -77,6 +77,12 @@ Browser test page ── WebRTC audio ──────────────
   backchannel, interruption and delegation policy, practice facts it can answer
   without a lookup) and a backend prompt (verification, booking procedure, tools,
   what to hand back). The cascade prompt carries both halves.
+- **Written text is turned into speakable text in one place**, `normalize.py`, before
+  any of it reaches a voice: numbers, dates, times, phone numbers, emails and web
+  addresses become plain words, and unit symbols are dropped. It is a pass of
+  precompiled patterns, tens of microseconds a sentence. Spoken as written, the
+  voice's "(415) 555-0142" was heard as "four fifteen five four two"; normalized, it
+  was heard exactly.
 - **Tools are defined once** and rendered for OpenAI and Anthropic. Two rules are
   enforced in code, not in a prompt: nothing on a patient's record is readable or
   changeable until two identifiers match on this call, and tools that change state
@@ -159,13 +165,13 @@ This is the part GPT-Live gives you for free and a cascade has to earn.
 - **Drafted replies cost a little extra** model and voice usage when a caller
   keeps talking. `SPECULATIVE_REPLIES=0` turns it off.
 - **Not done:** telephony, persistence (the EHR resets on restart), multi-language,
-  and an audio-level benchmark that replays recorded callers through both engines.
+  and recorded human callers (the spoken benchmark below uses synthesized voices).
 
 ## Tests
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                               # 92 tests, no keys or network needed
+pytest                               # 116 tests, no keys or network needed
 ```
 
 The turn-taking tests (`tests/test_cascade.py`) drive the engine with fake
@@ -187,6 +193,14 @@ None of this is needed to run it or talk to it.
   (`pip install playwright && playwright install chromium`).
 - **Scripted difficult callers.** `python evals/scenarios.py` runs the nine callers
   mentioned above, in text, against the real model (needs Claude credentials).
+- **Spoken synthetic calls.** `python evals/voice_calls.py --engine live` (or
+  `cascade`) places ten real voice calls with no browser: a simulated caller speaks
+  through ElevenLabs, audio streams both ways in real time, and every frame is
+  timestamped. It reports what was heard, the time from the end of the caller's
+  speech to the first sound of the reply, talk-over, and end-of-turn detection.
+- **What the voice is heard to say.** `python evals/tts_normalization.py` speaks
+  written numbers, dates and addresses as written and after `normalize()`, and checks
+  what GPT-Live and ElevenLabs Scribe each hear.
 - **Hosting it as a link.** The repo also deploys to Vercel as it is, with `main.py`
   as the entry point. A hosted server needs the provider keys and an `ACCESS_CODE`
   of at least 12 characters as environment variables and refuses to open without
@@ -199,7 +213,7 @@ None of this is needed to run it or talk to it.
 
 ```
 receptionist/
-  server.py  calls.py  config.py  prompts.py  tools.py  history.py  text.py
+  server.py  calls.py  config.py  prompts.py  tools.py  history.py  text.py  normalize.py
   engines/   live.py  cascade.py  brain.py  stt.py  tts.py  mock.py
   ehr/       store.py
 web/         index.html  app.js  audio.js  style.css  worklets/  (+ gate.html, setup.html when hosted)

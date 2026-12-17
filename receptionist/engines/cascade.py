@@ -40,13 +40,19 @@ from ..prompts import (
     interruption_note,
     silence_note,
 )
-from ..text import SentenceChunker, SpokenTracker, asks_for_time, is_backchannel, looks_like_echo, norm_key, speechify
+from ..normalize import normalize
+from ..text import SentenceChunker, SpokenTracker, asks_for_time, is_backchannel, looks_like_echo, norm_key, repeats_tail
 from .brain import BrainError, TextDelta
 from .stt import SAMPLE_RATE as INPUT_SAMPLE_RATE
 from .stt import STTError, STTEvent
 from .tts import TTSError
 
 MAX_TOOL_ROUNDS = 6
+# After a turn is committed, the transcriber can re-emit its last words for about this long.
+REPEAT_WINDOW_S = 2.0
+# A turn put back in the queue (something cut in before the reply began) is answered anyway
+# once this long has passed with no new words and the caller not speaking.
+PENDING_GRACE_S = 1.2
 _run_ids = itertools.count(1)
 
 
@@ -132,6 +138,8 @@ class CascadeCall(CallSession):
         self._segment_dismissed = False
         self._hold_timer: asyncio.Task | None = None
         self._drain_timer: asyncio.Task | None = None
+        self._pending_timer: asyncio.Task | None = None
+        self._last_stt_at = 0.0  # when the transcriber last reported any words
         self._flush_waiters: dict[int, asyncio.Future] = {}
         self._bubble = 1
         self._last_caption: tuple | None = None
@@ -220,7 +228,7 @@ class CascadeCall(CallSession):
 
     async def _shutdown(self) -> None:
         self.nudges.disarm()
-        for timer in (self._hold_timer, self._drain_timer):
+        for timer in (self._hold_timer, self._drain_timer, self._pending_timer):
             if timer is not None:
                 timer.cancel()
         for run in (self.spec, self.active):
@@ -282,6 +290,8 @@ class CascadeCall(CallSession):
             await self._on_nudge(item[1], item[2])
         elif kind == "hold_expired":
             await self._on_hold_expired(item[1])
+        elif kind == "pending_expired":
+            await self._on_pending_expired()
         elif kind == "drain_timeout":
             await self._on_drain_timeout(item[1])
         elif kind == "fatal":
@@ -337,6 +347,15 @@ class CascadeCall(CallSession):
             return
         text = event.text.strip()
         self.log.write("stt", event=event.kind, text=text, prob=event.prob)
+        if text:
+            self._last_stt_at = _now()
+            if self._repeats_turn_being_answered(text):
+                # The transcriber re-emitted the end of the turn that was just committed. It is
+                # not new speech, so it must neither cut the reply off nor linger as a half-heard turn.
+                if event.kind == "committed":
+                    self.partial = ""
+                self.log.write("dismissed", text=text, why="repeat of the turn being answered")
+                return
 
         if event.kind == "partial":
             if text == self.partial:
@@ -370,6 +389,9 @@ class CascadeCall(CallSession):
             self.partial = ""
             dismissed_earlier, self._segment_dismissed = self._segment_dismissed, False
             if not text:
+                # Whatever cut in came to nothing. If it had stopped a reply before it began,
+                # the caller's earlier words are still waiting for an answer.
+                await self._answer_pending()
                 return
             agent_text = self.active.spoken_text if self.active is not None else self.last_agent_text
             if dismissed_earlier and (is_backchannel(text) or self._is_echo(text, agent_text)):
@@ -393,6 +415,49 @@ class CascadeCall(CallSession):
         self.pending.pop()
         self.log.write("dismissed", text=text)
         self._arm_nudge_if_idle()
+
+    def _repeats_turn_being_answered(self, text: str) -> bool:
+        run = self.active
+        if run is None or not run.live or run.kind != "reply":
+            return False
+        just_committed = _now() - run.marks.get("confirmed", 0.0) < REPEAT_WINDOW_S
+        return just_committed and repeats_tail(text, run.user_text)
+
+    async def _answer_pending(self) -> None:
+        """Answer words that were put back in the queue when something cut in ahead of the reply."""
+        if self.pending and not (self.active is not None and self.active.live):
+            self._cancel_pending_timer()
+            await self._commit_turn()
+
+    def _arm_pending_timer(self) -> None:
+        self._cancel_pending_timer()
+
+        async def wait() -> None:
+            await asyncio.sleep(PENDING_GRACE_S)
+            self._post("pending_expired")
+
+        self._pending_timer = asyncio.ensure_future(wait())
+
+    def _cancel_pending_timer(self) -> None:
+        if self._pending_timer is not None:
+            self._pending_timer.cancel()
+            self._pending_timer = None
+
+    async def _on_pending_expired(self) -> None:
+        """Words cut in before a reply started, and no finished turn followed them.
+
+        Without this the caller's earlier words would wait in the queue for a transcript
+        that never comes, and the call would sit in silence (the silence nudges hold off
+        while a turn is queued). A phantom word after the end of a turn is the usual cause.
+        """
+        self._pending_timer = None
+        if not self.pending or (self.active is not None and self.active.live):
+            return
+        if self.user_speaking or _now() - self._last_stt_at < PENDING_GRACE_S:
+            self._arm_pending_timer()  # still talking, or still being transcribed: look again shortly
+            return
+        self.partial = ""  # the words that cut in never became a turn
+        await self._commit_turn()
 
     async def _caller_has_floor(self, text: str) -> bool:
         """Make sure the agent is not talking over `text`. False if the text is not a real interruption."""
@@ -578,6 +643,7 @@ class CascadeCall(CallSession):
             # Nothing reached the caller and nothing changed: as if it never happened.
             if run.kind == "reply":
                 self.pending.insert(0, run.user_text)  # they were still talking; keep it as one turn
+                self._arm_pending_timer()  # ...but answer it anyway if nothing more comes
             elif run.kind == "nudge":
                 self.nudges.retract()
             await self.emit("caption", role="agent", id=f"a{run.id}", text="", mode="replace", dismissed=True)
@@ -817,7 +883,7 @@ class CascadeCall(CallSession):
         run.produced.append({"role": "user", "content": results})
 
     async def _say(self, run: Run, stream: Any, round_index: int, sentence: str, flush: bool = False) -> None:
-        voiced = speechify(sentence)
+        voiced = normalize(sentence)  # written forms -> spoken words, before the voice sees them
         if not voiced:
             return
         sent = voiced + " "

@@ -8,134 +8,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-# ---------------------------------------------------------------------------
-# Numbers as words (the low-latency TTS model does not normalize text itself)
-# ---------------------------------------------------------------------------
+# Written text -> speakable text lives in one module, receptionist/normalize.py.
+# `speechify` is its older name here and stays as an alias.
+from .normalize import digit_words, normalize, number_words, ordinal_words  # noqa: E402,F401
 
-_ONES = [
-    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
-]  # fmt: skip
-_TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
-_ORDINALS = {
-    "one": "first", "two": "second", "three": "third", "five": "fifth", "eight": "eighth",
-    "nine": "ninth", "twelve": "twelfth",
-}  # fmt: skip
-
-
-def number_words(n: int) -> str:
-    if n < 0:
-        return "minus " + number_words(-n)
-    if n < 20:
-        return _ONES[n]
-    if n < 100:
-        tens, ones = divmod(n, 10)
-        return _TENS[tens] + (f"-{_ONES[ones]}" if ones else "")
-    if n < 1000:
-        hundreds, rest = divmod(n, 100)
-        return f"{_ONES[hundreds]} hundred" + (f" {number_words(rest)}" if rest else "")
-    if n < 1_000_000:
-        thousands, rest = divmod(n, 1000)
-        return f"{number_words(thousands)} thousand" + (f" {number_words(rest)}" if rest else "")
-    return " ".join(_ONES[int(d)] for d in str(n))
-
-
-def ordinal_words(n: int) -> str:
-    words = number_words(n)
-    head, sep, last = words.rpartition("-")
-    if not sep:
-        head, sep, last = words.rpartition(" ")
-    if last in _ORDINALS:
-        last = _ORDINALS[last]
-    elif last.endswith("y"):
-        last = last[:-1] + "ieth"
-    else:
-        last = last + "th"
-    return f"{head}{sep}{last}"
-
-
-def _pair_words(value: str) -> str:
-    """Read a 4-digit number as two pairs: 2180 -> twenty-one eighty, 1988 -> nineteen eighty-eight."""
-    first, second = int(value[:2]), int(value[2:])
-    if second == 0:
-        return f"{number_words(first)} hundred"
-    if second < 10:
-        return f"{number_words(first)} oh {number_words(second)}"
-    return f"{number_words(first)} {number_words(second)}"
-
-
-def _year_words(value: str) -> str:
-    year = int(value)
-    if 2000 <= year <= 2009:
-        return "two thousand" + (f" {number_words(year - 2000)}" if year > 2000 else "")
-    return _pair_words(value)
-
-
-def _digit_words(value: str) -> str:
-    return " ".join(_ONES[int(d)] for d in value)
-
-
-def _time_words(hour: int, minute: int, suffix: str) -> str:
-    if not suffix and (hour > 12 or hour == 0):  # 24-hour clock
-        suffix = "PM" if hour >= 12 else "AM"
-        hour = hour % 12 or 12
-    hour_words = number_words(hour)
-    if minute == 0:
-        return f"{hour_words} {suffix}".strip() if suffix else f"{hour_words} o'clock"
-    minute_words = f"oh {number_words(minute)}" if minute < 10 else number_words(minute)
-    return f"{hour_words} {minute_words} {suffix}".strip()
-
-
-_EMOJI = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0000FE0F\U0000200D]")
-_TAG = re.compile(r"</?[A-Za-z_][^<>]{0,80}>")
-# Reasoning or system markup must never be voiced, contents included.
-_HIDDEN_BLOCK = re.compile(r"<(thinking|reasoning|system|scratchpad)\b[^>]*>.*?(</\1>|$)", re.S | re.I)
-_BRACKETED = re.compile(r"\[[^\[\]]{0,80}\]")
-_STREET = r"(?:Street|St\b|Avenue|Ave\b|Road|Rd\b|Boulevard|Blvd\b|Drive|Way|Lane|Place)"
-
-
-def speechify(text: str) -> str:
-    """Turn model text into something a TTS voice reads the way a person would say it."""
-    t = _HIDDEN_BLOCK.sub(" ", text)
-    t = _TAG.sub(" ", t)
-    t = _BRACKETED.sub(" ", t)
-    t = _EMOJI.sub("", t)
-    t = re.sub(r"[*_`#~|]+", "", t)
-    t = re.sub(r"(?m)^\s*[-\u2022]\s+", "", t)
-    t = re.sub(r"\s*\u2014\s*", ", ", t)
-    t = re.sub(r"(?<=\d)\s*\u2013\s*(?=\d)", " to ", t).replace("\u2013", ", ").replace("&", " and ")
-    t = re.sub(r"\bDr\.\s*", "Doctor ", t)
-    t = re.sub(r"\b([ap])\.m\.?", lambda m: m[1].upper() + "M", t, flags=re.I)
-    # Clock times: 2:30 PM, 14:05, 10 AM
-    t = re.sub(
-        r"\b(\d{1,2}):(\d{2})(?:\s*([AaPp][Mm])\b)?",
-        lambda m: _time_words(int(m[1]), int(m[2]), (m[3] or "").upper()),
-        t,
-    )
-    t = re.sub(r"\b(\d{1,2})\s*([AaPp][Mm])\b", lambda m: f"{number_words(int(m[1]))} {m[2].upper()}", t)
-    # Money
-    t = re.sub(
-        r"\$(\d{1,6})(?:\.(\d{2}))?",
-        lambda m: f"{number_words(int(m[1]))} dollars" + (f" and {number_words(int(m[2]))} cents" if m[2] and int(m[2]) else ""),
-        t,
-    )
-    t = re.sub(r"(\d)\s*%", r"\1 percent", t)
-    # Phone numbers, then the emergency number
-    t = re.sub(
-        r"\(?\b(\d{3})\)?[-.\s]\s?(\d{3})[-.\s](\d{4})\b",
-        lambda m: f"{_digit_words(m[1])}, {_digit_words(m[2])}, {_digit_words(m[3])}",
-        t,
-    )
-    t = re.sub(r"\b911\b", "nine one one", t)
-    # Ordinals, street numbers, years, then any remaining numbers
-    t = re.sub(r"\b(\d{1,3})(?:st|nd|rd|th)\b", lambda m: ordinal_words(int(m[1])), t)
-    t = re.sub(rf"\b(\d{{4}})(?=\s+(?:[A-Z][a-z]+\s+){{1,2}}{_STREET})", lambda m: _pair_words(m[1]), t)
-    t = re.sub(r"\b((?:19|20)\d{2})\b", lambda m: _year_words(m[1]), t)
-    t = re.sub(r"\b(\d{1,4})\.(\d{1,3})\b", lambda m: f"{number_words(int(m[1]))} point {_digit_words(m[2])}", t)
-    t = re.sub(r"\b\d{5,}\b", lambda m: _digit_words(m[0]), t)
-    t = re.sub(r"\b\d{1,4}\b", lambda m: number_words(int(m[0])), t)
-    t = re.sub(r"\s+([,.!?;:])", r"\1", t)
-    return re.sub(r"\s+", " ", t).strip()
+speechify = normalize
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +99,16 @@ def is_backchannel(text: str) -> bool:
     tokens = [re.sub(r"[^a-z]", "", w) for w in words(text)]
     tokens = [t for t in tokens if t]
     return bool(tokens) and all(t in _BACKCHANNELS for t in tokens)
+
+
+def repeats_tail(heard: str, said: str) -> bool:
+    """True when `heard` is just the last few words of `said` over again.
+
+    A streaming recogniser sometimes re-emits the end of an utterance it has already
+    finalised ("...tomorrow then. Thanks." and then, a moment later, "Thanks.").
+    """
+    h, s = words(heard), words(said)
+    return bool(h) and len(h) <= len(s) and s[-len(h) :] == h
 
 
 def looks_like_echo(heard: str, agent_text: str) -> bool:

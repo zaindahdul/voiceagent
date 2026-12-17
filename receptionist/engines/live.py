@@ -27,6 +27,7 @@ from typing import Any
 
 from ..calls import AppState, CallSession, ClientChannel, NudgePolicy
 from ..history import History
+from ..normalize import normalize
 from ..prompts import (
     backend_instructions,
     backend_system_blocks,
@@ -432,6 +433,7 @@ class LiveCall(CallSession):
                 await self.note(str(err), "error")
                 text = "The scheduling system is not responding right now. Apologize, and offer to take a message or try again in a moment."
             text = (text or "Nothing could be completed. Ask the caller to say what they need once more.").strip()
+            text = normalize(text)  # numbers, dates and addresses as words, so the voice model reads them right
             await self._send(
                 {"type": "session.commentary.append", "delegation_id": delegation_id, "content": text[:_COMMENTARY_LIMIT]}
             )
