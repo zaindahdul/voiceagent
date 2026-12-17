@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AI receptionist test bench</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div>
+        <h1><span id="practice">Dental practice</span> <span class="muted">AI receptionist test bench</span></h1>
+        <p class="muted" id="subtitle">Talk to the receptionist through your microphone. Headphones give the cleanest interruptions.</p>
+      </div>
+      <div class="status" id="status" data-state="idle"><span class="dot"></span><span id="status-text">Not connected</span></div>
+    </header>
+
+    <div class="banner" id="banner" hidden></div>
+
+    <main class="grid">
+      <!-- Left: controls and timing -->
+      <section class="col">
+        <div class="card">
+          <h2>Call</h2>
+          <label class="field-label" id="engine-label">Engine</label>
+          <div class="engines" id="engines" role="radiogroup" aria-labelledby="engine-label"></div>
+          <p class="hint" id="engine-hint"></p>
+
+          <label class="field-label" for="caller">Caller ID to simulate</label>
+          <select id="caller"></select>
+
+          <div class="call-row">
+            <button id="call" class="primary" type="button">Start call</button>
+            <div class="meter" title="Microphone level"><div id="meter-fill"></div></div>
+          </div>
+          <p class="hint" id="models"></p>
+        </div>
+
+        <div class="card">
+          <h2>Response time</h2>
+          <div class="hero">
+            <div class="hero-value"><span id="latency-last">–</span><span class="unit">ms</span></div>
+            <div class="hero-label">Last turn: caller stops speaking to first sound from the receptionist</div>
+          </div>
+          <div class="tiles">
+            <div class="tile"><div class="tile-value" id="latency-median">–</div><div class="tile-label">Median (ms)</div></div>
+            <div class="tile"><div class="tile-value" id="latency-max">–</div><div class="tile-label">Slowest (ms)</div></div>
+            <div class="tile"><div class="tile-value" id="latency-count">0</div><div class="tile-label">Turns measured</div></div>
+          </div>
+          <div class="bars-wrap">
+            <div class="bars" id="latency-bars" role="img" aria-label="Response time for each turn"></div>
+            <div class="bars-axis"><span>first turn</span><span>latest</span></div>
+            <div class="tooltip" id="tooltip" hidden></div>
+          </div>
+          <details class="table-view">
+            <summary>Per-turn detail</summary>
+            <table>
+              <thead><tr><th>Turn</th><th>Response</th><th>Notes</th></tr></thead>
+              <tbody id="latency-rows"></tbody>
+            </table>
+          </details>
+          <p class="hint">Measured in this browser at the edges of the audio, the same way for every engine.</p>
+        </div>
+
+        <div class="card">
+          <h2>Patients to play</h2>
+          <p class="hint">The receptionist verifies name and date of birth before touching a record.</p>
+          <table class="cast"><tbody id="cast"></tbody></table>
+        </div>
+      </section>
+
+      <!-- Middle: the conversation -->
+      <section class="col">
+        <div class="card conversation">
+          <div class="conversation-head">
+            <h2>Conversation</h2>
+            <span class="pill" id="floor" data-state="idle">Idle</span>
+          </div>
+          <div class="transcript" id="transcript" aria-live="polite">
+            <p class="empty">Start a call and say hello. Try interrupting, changing your mind, or going quiet.</p>
+          </div>
+          <form class="say" id="say-form" hidden>
+            <input id="say-input" type="text" placeholder="Mock mode: type what the caller says" autocomplete="off" />
+            <button type="submit">Say</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Right: what the agent did -->
+      <section class="col">
+        <div class="card">
+          <h2>Tool activity</h2>
+          <div class="tools" id="tools"><p class="empty">Lookups and bookings appear here as they happen.</p></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Schedule</h2>
+            <div class="actions">
+              <button id="conflict" type="button" title="The next booking attempt will find its slot was just taken">Make next booking collide</button>
+              <button id="reset" type="button">Reset</button>
+            </div>
+          </div>
+          <table class="schedule">
+            <thead><tr><th>When</th><th>Patient</th><th>Visit</th><th>With</th></tr></thead>
+            <tbody id="schedule"></tbody>
+          </table>
+          <div id="messages"></div>
+        </div>
+
+        <div class="card">
+          <h2>Event log</h2>
+          <div class="log" id="log"></div>
+        </div>
+      </section>
+    </main>
+
+    <audio id="remote-audio" autoplay playsinline></audio>
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>

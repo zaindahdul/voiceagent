@@ -1,0 +1,8 @@
+# Runtime dependencies (Python 3.10+)
+fastapi>=0.115
+uvicorn[standard]>=0.30
+websockets>=13
+python-dotenv>=1.0
+tzdata>=2024.1            # IANA time zones for Windows
+openai>=3.72              # GPT-Live sessions + sideband control connection
+anthropic>=2.22           # Claude brain for the cascade engine

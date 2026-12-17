@@ -1,0 +1,533 @@
+"""Engine 1: GPT-Live, OpenAI's full-duplex voice model, with a delegated backend.
+
+GPT-Live owns the conversation: it listens while it speaks, decides when to talk,
+backchannels and yields to interruptions natively. It does not run tools itself.
+When the caller needs something done it *delegates* to a backend:
+
+* ``live``         - a Responses model (GPT-6 Luna by default) picks the tools;
+                     this server runs them and returns the results.
+* ``live-claude``  - client delegation: this server builds the context from the
+                     transcript, runs Claude with the same tools, and hands the
+                     answer back for GPT-Live to say.
+
+Audio never touches this server. The browser has a WebRTC connection straight to
+OpenAI; this server attaches a second, control-only connection (a "sideband") to
+the same session and does everything else from there: tool execution, captions,
+nudges and hang-up. That is the same shape a phone deployment has, where the
+audio leg is SIP and there is no browser at all.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from ..calls import AppState, CallSession, ClientChannel, NudgePolicy
+from ..history import History
+from ..prompts import (
+    backend_instructions,
+    backend_system_blocks,
+    live_greeting_item,
+    live_instructions,
+    live_silence_instruction,
+)
+from ..text import asks_for_time
+from ..tools import ToolOutcome
+from .brain import BrainError, run_tool_loop
+
+_NEW_BUBBLE_GAP_MS = 1800  # silence after which a speaker's captions start a new bubble
+_COMMENTARY_LIMIT = 1600  # characters; appended context is capped at 500 tokens
+_DONE_EVENTS = {"response.completed", "response.incomplete", "response.failed", "response.cancelled"}
+
+
+def _now() -> float:
+    return time.perf_counter()
+
+
+@dataclass
+class _BackendTurn:
+    """One delegated task as seen through nested Responses events."""
+
+    started: float = field(default_factory=_now)
+    calls: list[dict] = field(default_factory=list)  # completed function_call items awaiting results
+    rounds: int = 0
+    text: str = ""
+
+
+class LiveCall(CallSession):
+    engine = "live"
+
+    def __init__(
+        self,
+        app: AppState,
+        channel: ClientChannel,
+        caller_phone: str | None = None,
+        *,
+        backend: str = "responses",  # "responses" | "claude"
+        brain: Any = None,
+    ) -> None:
+        self.engine = "live" if backend == "responses" else "live-claude"
+        super().__init__(app, channel, caller_phone)
+        self.backend = backend
+        self.brain = brain
+        self.conn: Any = None
+        self.session_id = ""
+        self.nudges = NudgePolicy(self.settings, self._nudge_due)
+        self._seen: set[str] = set()
+        self._handled_calls: set[str] = set()
+        self._turns: dict[str, _BackendTurn] = {}
+        self._background: set[asyncio.Task] = set()
+        self._work = 0  # delegated tasks in flight
+        self._event_seq = 0
+        # Who is talking, as reported by the browser's activity detectors.
+        self.user_speaking = False
+        self.agent_speaking = False
+        self._agent_quiet = asyncio.Event()
+        self._agent_quiet.set()
+        self._agent_spoke = asyncio.Event()
+        # Captions
+        self._bubbles: dict[str, dict] = {}
+        self._bubble_seq = 0
+        self._last_role = ""
+        self._lines: list[tuple[str, str]] = []  # (role, text) per bubble, for the Claude delegate
+        self._delegated_upto = 0
+        # Claude delegate state
+        self._delegate_lock = asyncio.Lock()
+        self._backend_history = History()
+        self._closing = False
+        self._close_reason = ""
+        self._recovered = False
+
+    # ------------------------------------------------------------------
+    # Session start
+    # ------------------------------------------------------------------
+    def _client(self) -> Any:
+        if self.app.openai is None:
+            from openai import AsyncOpenAI
+
+            # No automatic retries: a retried create could start a second billed session.
+            self.app.openai = AsyncOpenAI(api_key=self.settings.openai_api_key, max_retries=0)
+        return self.app.openai
+
+    def session_config(self) -> dict:
+        s = self.settings
+        if self.backend == "responses":
+            responses: dict[str, Any] = {
+                "model": s.live_backend_model,
+                "instructions": backend_instructions(self.app.ehr, self.ctx),
+                "tools": self.app.registry.openai_tools(),
+                "tool_choice": "auto",
+                "parallel_tool_calls": True,
+            }
+            if s.live_backend_effort:
+                responses["reasoning"] = {"effort": s.live_backend_effort}
+            delegation: dict[str, Any] = {"type": "responses", "responses": responses}
+        else:
+            delegation = {"type": "client"}
+        if s.live_ack_delay_ms >= 0:
+            delegation["acknowledgement_delay_ms"] = min(800, s.live_ack_delay_ms)
+        return {
+            "model": s.live_model,
+            "instructions": live_instructions(self.app.ehr, self.ctx, s.live_model),
+            "input": [live_greeting_item()],
+            "audio": {"output": {"voice": s.live_voice}},
+            "delegation": delegation,
+        }
+
+    async def run(self, start: dict) -> None:
+        sdp = str(start.get("sdp") or "")
+        if not sdp.strip():
+            await self._fail("The browser did not send a WebRTC offer.")
+            return
+        if self.backend == "claude" and self.brain is None:
+            if self.app.brain is None:
+                from .brain import ClaudeBrain
+
+                self.app.brain = ClaudeBrain(self.settings)
+            self.brain = self.app.brain
+        client = self._client()
+        try:
+            created = await client.live.create(session=self.session_config(), transport={"type": "webrtc", "sdp": sdp})
+        except Exception as err:
+            await self._fail(_describe_openai_error(err, self.settings.live_model))
+            return
+        self.session_id = created.session.id
+        self.log.write("live_session", session_id=self.session_id, model=self.settings.live_model, backend=self.backend)
+        await self.emit(
+            "ready",
+            call_id=self.call_id,
+            engine=self.engine,
+            sdp_answer=created.transport.sdp,
+            session_id=self.session_id,
+            models={
+                "voice": self.settings.live_model,
+                "backend": self.settings.live_backend_model if self.backend == "responses" else self.settings.claude_model,
+            },
+        )
+        await self.emit("ehr", **self.app.ehr.snapshot())
+        if self.backend == "claude":
+            self._spawn(self.brain.prewarm(system=self._backend_system(), tools=self.app.registry.anthropic_tools()))
+        try:
+            async with client.live.sideband.connect(session_id=self.session_id) as conn:
+                self.conn = conn
+                await self.note("Server control connection attached to the voice session.")
+                if self._closing:  # the caller hung up while we were still connecting
+                    await self._send({"type": "session.close"})
+                self._spawn(self._arm_after_greeting())
+                await self._read(conn)
+        except Exception as err:
+            if not self._closing:
+                await self.note(f"Lost the control connection to the voice session: {_describe_openai_error(err, self.settings.live_model)}", "error")
+                self._close_reason = self._close_reason or "connection to the voice session was lost"
+        finally:
+            self.conn = None
+            self.nudges.disarm()
+            for task in list(self._background):
+                task.cancel()
+            await asyncio.gather(*self._background, return_exceptions=True)
+            await self.finish(self._close_reason or "call ended")
+
+    async def _arm_after_greeting(self) -> None:
+        """Start the silence clock even if the browser never reports audio activity."""
+        await asyncio.sleep(5.0)
+        self._rearm()
+
+    async def _fail(self, message: str) -> None:
+        await self.emit("error", message=message)
+        await self.finish(f"error: {message}")
+
+    async def _read(self, conn: Any) -> None:
+        from websockets.exceptions import ConnectionClosed
+
+        while True:
+            try:
+                raw = await conn.recv_bytes()
+            except ConnectionClosed:
+                return
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            try:
+                done = await self._on_event(event)
+            except Exception as err:  # one malformed event must not drop the call
+                await self.note(f"Error handling {event.get('type')}: {type(err).__name__}: {err}", "error")
+                continue
+            if done:
+                return
+
+    def _spawn(self, coro: Any) -> asyncio.Task:
+        task = asyncio.ensure_future(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return task
+
+    async def _send(self, event: dict) -> bool:
+        conn = self.conn
+        if conn is None:
+            return False
+        self._event_seq += 1
+        event.setdefault("event_id", f"app_{self._event_seq}")
+        try:
+            await conn.send(event)
+            self.log.write("sent", **{k: v for k, v in event.items() if k != "item"}, item_type=(event.get("item") or {}).get("type"))
+            return True
+        except Exception as err:
+            self.log.write("send_failed", type=event.get("type"), error=str(err))
+            return False
+
+    # ------------------------------------------------------------------
+    # Events from the voice session
+    # ------------------------------------------------------------------
+    async def _on_event(self, event: dict) -> bool:
+        kind = event.get("type") or ""
+        if kind in ("session.input_audio.append", "session.output_audio.delta"):
+            return False  # reflected audio; the browser carries the real media
+        event_id = event.get("event_id")
+        if event_id:
+            # Attaching replays the last few seconds; never act on an event twice.
+            if event_id in self._seen:
+                return False
+            self._seen.add(event_id)
+
+        if kind == "session.input_transcript.delta":
+            await self._caption("user", event)
+        elif kind == "session.output_transcript.delta":
+            await self._caption("agent", event)
+        elif kind == "session.delegation.created":
+            await self._on_delegation(event)
+        elif kind == "response.event":
+            await self._on_response_event(event)
+        elif kind == "session.started":
+            self.log.write("session_started")
+        elif kind == "session.closed":
+            usage = (event.get("usage") or {}).get("seconds")
+            self.log.write("session_closed", reason=event.get("reason"), seconds=usage)
+            if not self._close_reason:
+                self._close_reason = {
+                    "close_requested": "call ended",
+                    "remote_hangup": "caller hung up",
+                    "expired": "the session reached its time limit",
+                    "content": "the session was ended by a safety filter",
+                    "connection_lost": "the audio connection was lost",
+                }.get(event.get("reason") or "", "call ended")
+            self._closing = True
+            return True
+        elif kind == "session.usage.updated":
+            self.log.write("usage", seconds=(event.get("usage") or {}).get("seconds"))
+        elif kind == "error":
+            await self._on_error(event)
+        else:
+            self.log.write("event", type=kind)
+        return False
+
+    async def _on_error(self, event: dict) -> None:
+        error = event.get("error") or {}
+        code, message = error.get("code") or "", error.get("message") or "unknown error"
+        self.log.write("live_error", code=code, message=message, param=error.get("param"))
+        await self.note(f"Voice session error ({code or 'error'}): {message}", "error")
+        if code == "responses_validation_failed" and self.backend == "responses" and not self._recovered:
+            # A backend setting this model or account does not accept leaves delegation
+            # broken until corrected, so fall back to the plainest configuration once.
+            self._recovered = True
+            await self._send(
+                {
+                    "type": "session.update",
+                    "session": {"delegation": {"type": "responses", "responses": {"reasoning": None, "parallel_tool_calls": False}}},
+                }
+            )
+            await self.note("Reset the backend to default reasoning settings and continued.")
+
+    # -- captions ----------------------------------------------------------------
+    async def _caption(self, role: str, event: dict) -> None:
+        delta = event.get("delta") or ""
+        if not delta:
+            return
+        start_ms, end_ms = int(event.get("start_ms") or 0), int(event.get("end_ms") or 0)
+        bubble = self._bubbles.get(role)
+        other_spoke_since = self._last_role not in ("", role)
+        if bubble is None or (start_ms - bubble["end_ms"] > _NEW_BUBBLE_GAP_MS) or (other_spoke_since and start_ms - bubble["end_ms"] > 500):
+            self._bubble_seq += 1
+            bubble = {"id": f"{role[0]}{self._bubble_seq}", "end_ms": end_ms, "index": len(self._lines)}
+            self._bubbles[role] = bubble
+            self._lines.append((role, ""))
+        bubble["end_ms"] = max(bubble["end_ms"], end_ms)
+        line_role, text = self._lines[bubble["index"]]
+        self._lines[bubble["index"]] = (line_role, text + delta)
+        self._last_role = role
+        self.log.say("caller" if role == "user" else "agent", delta)
+        self.log.write("transcript", role=role, delta=delta, start_ms=start_ms, end_ms=end_ms)
+        await self.emit("caption", role=role, id=bubble["id"], text=delta, mode="append")
+        if role == "user":
+            self.nudges.caller_spoke()
+            if asks_for_time(self._lines[bubble["index"]][1]):
+                self.nudges.caller_asked_for_time()
+
+    # -- delegation ----------------------------------------------------------------
+    async def _on_delegation(self, event: dict) -> None:
+        delegation = event.get("delegation") or {}
+        delegation_id, target = delegation.get("id") or "", delegation.get("target") or ""
+        self._turns[delegation_id] = _BackendTurn()
+        self._work += 1
+        self.nudges.disarm()
+        self.log.write("delegation", id=delegation_id, target=target, offset_ms=event.get("offset_ms"))
+        await self.emit("delegation", id=delegation_id, target=target, phase="start")
+        if target == "client":
+            self._spawn(self._claude_delegate(delegation_id))
+
+    def _work_done(self, delegation_id: str, summary: str = "") -> None:
+        turn = self._turns.pop(delegation_id, None)
+        self._work = max(0, self._work - 1)
+        elapsed = round((_now() - turn.started) * 1000) if turn else None
+        self.log.write("delegation_done", id=delegation_id, ms=elapsed, result=summary)
+        self._spawn(self.emit("delegation", id=delegation_id, phase="done", ms=elapsed, result=summary))
+        self._rearm()
+
+    async def _on_response_event(self, envelope: dict) -> None:
+        """Nested Responses events for a task delegated to an OpenAI backend model."""
+        inner = envelope.get("event") or {}
+        kind = inner.get("type") or ""
+        delegation_id = envelope.get("delegation_id") or ""
+        turn = self._turns.get(delegation_id)
+        if turn is None:  # e.g. a continuation whose delegation event we attached too late to see
+            turn = self._turns[delegation_id] = _BackendTurn()
+            self._work += 1
+        if kind == "response.created":
+            turn.rounds += 1
+        elif kind == "response.output_item.done":
+            item = inner.get("item") or {}
+            call_id = item.get("call_id")
+            if item.get("type") == "function_call" and call_id and call_id not in self._handled_calls:
+                self._handled_calls.add(call_id)
+                turn.calls.append(item)
+        elif kind == "response.output_text.done":
+            turn.text = str(inner.get("text") or "")
+        elif kind in _DONE_EVENTS:
+            calls, turn.calls = turn.calls, []
+            if calls and kind == "response.completed":
+                self._spawn(self._answer_function_calls(calls))
+            else:
+                if kind != "response.completed":
+                    await self.note(f"Backend response ended early ({kind}).", "error")
+                self._work_done(delegation_id, turn.text)
+
+    async def _answer_function_calls(self, calls: list[dict]) -> None:
+        """Run the tools the backend asked for, return every result, then let it continue."""
+        for item in calls:
+            args = self.app.registry.parse_arguments(item.get("arguments"))
+            outcome = await self.run_tool(str(item.get("name") or ""), args)
+            await self._send(
+                {
+                    "type": "response.item.create",
+                    "item": {"type": "function_call_output", "call_id": item["call_id"], "output": outcome.to_json()},
+                }
+            )
+        await self._send({"type": "response.create"})
+        if self.ctx.end_call_requested and not self._closing:
+            self._spawn(self._hang_up_after_farewell("agent ended the call"))
+
+    # -- Claude as the delegate (client delegation) ---------------------------------
+    def _backend_system(self) -> list[dict]:
+        return backend_system_blocks(self.app.ehr, self.ctx)
+
+    def _transcript_since_last_delegation(self) -> str:
+        lines = self._lines[self._delegated_upto :]
+        self._delegated_upto = len(self._lines)
+        return "\n".join(f"{'Caller' if role == 'user' else 'Maya'}: {text.strip()}" for role, text in lines if text.strip())
+
+    async def _claude_delegate(self, delegation_id: str) -> None:
+        async with self._delegate_lock:  # one task at a time, in the order they were delegated
+            await asyncio.sleep(0.12)  # let the last transcript fragments of the request arrive
+            transcript = self._transcript_since_last_delegation() or "(no new speech)"
+            self._backend_history.add_user_text(
+                "Conversation since your last note (speech transcripts; they can contain mistakes):\n"
+                f"{transcript}\n\nHandle the caller's latest request."
+            )
+            try:
+                text, produced = await run_tool_loop(
+                    self.brain,
+                    system=self._backend_system(),
+                    messages=self._backend_history.messages,
+                    tools=self.app.registry.anthropic_tools(),
+                    registry=self.app.registry,
+                    ctx=self.ctx,
+                    on_tool=self._delegate_tool_done,
+                )
+                self._backend_history.extend(produced)
+            except BrainError as err:
+                await self.note(str(err), "error")
+                text = "The scheduling system is not responding right now. Apologize, and offer to take a message or try again in a moment."
+            text = (text or "Nothing could be completed. Ask the caller to say what they need once more.").strip()
+            await self._send(
+                {"type": "session.commentary.append", "delegation_id": delegation_id, "content": text[:_COMMENTARY_LIMIT]}
+            )
+            self._work_done(delegation_id, text)
+            if self.ctx.end_call_requested and not self._closing:
+                self._spawn(self._hang_up_after_farewell("agent ended the call"))
+
+    async def _delegate_tool_done(self, outcome: ToolOutcome) -> None:
+        self.log.write("tool", name=outcome.name, args=outcome.args, ok=outcome.ok, result=outcome.data, ms=outcome.ms)
+        await self.announce_tool(outcome)
+
+    # ------------------------------------------------------------------
+    # Input from the browser (activity for nudging, latency, hang-up)
+    # ------------------------------------------------------------------
+    async def on_client_json(self, msg: dict) -> None:
+        kind = msg.get("type")
+        if kind == "hangup":
+            await self._close("caller hung up")
+        elif kind == "latency":
+            self.record_latency(float(msg.get("ms") or 0))
+        elif kind == "activity":
+            who, event = msg.get("who"), msg.get("event")
+            if who == "user":
+                self.user_speaking = event == "speech_start"
+                if self.user_speaking:
+                    self.nudges.disarm()
+            elif who == "agent":
+                self.agent_speaking = event == "audio_start"
+                if self.agent_speaking:
+                    self._agent_quiet.clear()
+                    self._agent_spoke.set()
+                else:
+                    self._agent_quiet.set()
+            self._rearm()
+
+    def _rearm(self) -> None:
+        """Run the silence clock only while nobody is talking and nothing is in flight."""
+        if self.user_speaking or self.agent_speaking or self._work > 0 or self._closing or self.conn is None:
+            self.nudges.disarm()
+        elif not self.nudges.armed:
+            self.nudges.arm()
+
+    async def _nudge_due(self, level: int, seconds: float) -> None:
+        if self.user_speaking or self.agent_speaking or self._work > 0 or self._closing:
+            self.nudges.retract()
+            return
+        await self.note(f"Caller silent for {seconds:.0f}s: nudge {level} of 3.")
+        await self._send(
+            {"type": "session.instructions.append", "delegation_id": None, "content": live_silence_instruction(level, seconds)}
+        )
+        if level >= 3:
+            self._spawn(self._hang_up_after_farewell("no response from caller"))
+        else:
+            self.nudges.arm()  # restarted when the agent finishes speaking; this covers it not speaking at all
+
+    # ------------------------------------------------------------------
+    # Ending the call
+    # ------------------------------------------------------------------
+    async def _hang_up_after_farewell(self, reason: str) -> None:
+        """Let the goodbye play out, then close. Bounded, in case no audio activity is reported."""
+        self._agent_spoke.clear()
+        if not self.agent_speaking:
+            try:
+                await asyncio.wait_for(self._agent_spoke.wait(), timeout=3.0)
+            except asyncio.TimeoutError:
+                pass
+        try:
+            await asyncio.wait_for(self._agent_quiet.wait(), timeout=8.0)
+        except asyncio.TimeoutError:
+            pass
+        await asyncio.sleep(0.4)
+        await self._close(reason)
+
+    async def _close(self, reason: str) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._close_reason = reason
+        self.nudges.disarm()
+        if not await self._send({"type": "session.close"}):
+            return  # not attached yet; run() sends the close as soon as it is
+        # `session.closed` normally arrives within a moment and ends the read loop.
+        # If it does not, drop the control connection so the call still ends.
+        conn = self.conn
+
+        async def force() -> None:
+            await asyncio.sleep(4.0)
+            if conn is not None and self.conn is conn:
+                try:
+                    await conn.close()
+                except Exception:
+                    pass
+
+        self._spawn(force())
+
+
+def _describe_openai_error(err: Exception, model: str) -> str:
+    status = getattr(err, "status_code", None)
+    message = getattr(err, "message", None) or str(err)
+    if status == 401:
+        return "OpenAI rejected the API key. Check OPENAI_API_KEY."
+    if status in (403, 404):
+        return f"This OpenAI project cannot use {model} ({message}). Check LIVE_MODEL and your project's model access."
+    if status == 429:
+        return f"OpenAI rate or session limit reached ({message})."
+    if status:
+        return f"OpenAI returned HTTP {status}: {message}"
+    return f"{type(err).__name__}: {message}"

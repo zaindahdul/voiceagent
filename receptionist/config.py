@@ -1,0 +1,166 @@
+"""Runtime settings, read once from the environment (and `.env` in the repo root).
+
+Every knob that changes how the receptionist sounds or how fast it answers lives
+here so a reviewer can tune it without reading the engines.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent.parent
+WEB_DIR = ROOT / "web"
+
+load_dotenv(ROOT / ".env")
+
+
+def _str(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def _choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
+    value = _str(name, default).lower()
+    return value if value in allowed else default
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    try:
+        return float(raw) if raw and raw.strip() else default
+    except ValueError:
+        return default
+
+
+def _int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    try:
+        return int(raw) if raw and raw.strip() else default
+    except ValueError:
+        return default
+
+
+def _anthropic_credentials_present() -> bool:
+    if _str("ANTHROPIC_API_KEY") or _str("ANTHROPIC_AUTH_TOKEN"):
+        return True
+    # A browser sign-in made with `ant auth login` is stored as a profile on disk.
+    profiles = Path.home() / ".config" / "anthropic"
+    try:
+        return profiles.is_dir() and any(profiles.iterdir())
+    except OSError:
+        return False
+
+
+@dataclass
+class Settings:
+    # --- server ---------------------------------------------------------
+    host: str = field(default_factory=lambda: _str("HOST", "127.0.0.1"))
+    port: int = field(default_factory=lambda: _int("PORT", 8000))
+    log_dir: Path = field(default_factory=lambda: Path(_str("LOG_DIR", str(ROOT / "logs" / "calls"))))
+    # MOCK=1 swaps every paid provider for a local fake (beeps instead of a voice).
+    # Used by the test-suite and for poking at the UI without keys.
+    mock: bool = field(default_factory=lambda: _bool("MOCK", False))
+
+    # --- credentials ----------------------------------------------------
+    openai_api_key: str = field(default_factory=lambda: _str("OPENAI_API_KEY"))
+    elevenlabs_api_key: str = field(default_factory=lambda: _str("ELEVENLABS_API_KEY"))
+    # The Anthropic SDK resolves its own credentials (ANTHROPIC_API_KEY, or an
+    # `ant auth login` profile), so we only record whether a key is in the env.
+    anthropic_api_key_set: bool = field(default_factory=lambda: _anthropic_credentials_present())
+
+    # --- engine 1: GPT-Live (full-duplex voice) + delegated backend -----
+    live_model: str = field(default_factory=lambda: _str("LIVE_MODEL", "gpt-live-1.1"))
+    live_voice: str = field(default_factory=lambda: _str("LIVE_VOICE", "marin"))
+    live_backend_model: str = field(default_factory=lambda: _str("LIVE_BACKEND_MODEL", "gpt-6-luna"))
+    live_backend_effort: str = field(default_factory=lambda: _str("LIVE_BACKEND_EFFORT", "low"))
+    # Milliseconds GPT-Live waits before it auto-acknowledges a delegation
+    # ("let me check"). -1 keeps the API default.
+    live_ack_delay_ms: int = field(default_factory=lambda: _int("LIVE_ACK_DELAY_MS", -1))
+
+    # --- Claude (cascade brain, and optional GPT-Live delegate) ---------
+    claude_model: str = field(default_factory=lambda: _str("BRAIN_MODEL", "claude-haiku-5-5"))
+    # Thinking is off for voice turns, which the API allows only at low/medium/high effort.
+    claude_effort: str = field(default_factory=lambda: _choice("BRAIN_EFFORT", "low", ("low", "medium", "high")))
+    claude_max_tokens: int = field(default_factory=lambda: _int("BRAIN_MAX_TOKENS", 1024))
+
+    # --- engine 2: cascade (ElevenLabs STT -> Claude -> ElevenLabs TTS) -
+    eleven_voice_id: str = field(default_factory=lambda: _str("ELEVENLABS_VOICE_ID", "cgSgspJ2msm6clMCkdW9"))
+    eleven_tts_model: str = field(default_factory=lambda: _str("ELEVENLABS_TTS_MODEL", "eleven_flash_v2_5"))
+    eleven_tts_speed: float = field(default_factory=lambda: _float("ELEVENLABS_TTS_SPEED", 1.0))
+    eleven_stt_model: str = field(default_factory=lambda: _str("ELEVENLABS_STT_MODEL", "scribe_v3_live"))
+    eleven_host: str = field(default_factory=lambda: _str("ELEVENLABS_HOST", "api.elevenlabs.io"))
+    stt_language: str = field(default_factory=lambda: _str("STT_LANGUAGE", "en"))
+    # Scribe v3 Live predicts end-of-turn from context. `eager` is the probability
+    # at which we start drafting a reply speculatively; `end_of_turn` is where the
+    # turn is committed and the drafted reply is released.
+    stt_eager_threshold: float = field(default_factory=lambda: _float("STT_EAGER_EOT_THRESHOLD", 0.6))
+    stt_eot_threshold: float = field(default_factory=lambda: _float("STT_EOT_THRESHOLD", 0.9))
+    # Silence fallback for turns the model does not predict.
+    stt_vad_silence_secs: float = field(default_factory=lambda: _float("STT_VAD_SILENCE_SECS", 1.2))
+    stt_chunk_ms: int = field(default_factory=lambda: _int("STT_CHUNK_MS", 80))
+    speculative: bool = field(default_factory=lambda: _bool("SPECULATIVE_REPLIES", True))
+
+    # --- interruption handling (cascade) --------------------------------
+    # When the caller starts talking over the agent the browser pauses playback
+    # at once. If no real words arrive in time, playback resumes.
+    hold_max_ms: int = field(default_factory=lambda: _int("HOLD_MAX_MS", 2000))
+    hold_after_speech_end_ms: int = field(default_factory=lambda: _int("HOLD_AFTER_SPEECH_END_MS", 900))
+    # Ignore "interruptions" that are just the agent's own words leaking back
+    # through the speakers into the microphone.
+    echo_guard: bool = field(default_factory=lambda: _bool("ECHO_GUARD", True))
+    # ...but only when the browser heard no voice at the microphone in this window.
+    echo_voice_window_ms: int = field(default_factory=lambda: _int("ECHO_VOICE_WINDOW_MS", 2500))
+
+    # --- nudging (both engines) -----------------------------------------
+    nudge_first_s: float = field(default_factory=lambda: _float("NUDGE_FIRST_S", 8.0))
+    nudge_second_s: float = field(default_factory=lambda: _float("NUDGE_SECOND_S", 10.0))
+    nudge_final_s: float = field(default_factory=lambda: _float("NUDGE_FINAL_S", 10.0))
+    # Used instead of nudge_first_s after the caller asks for a moment.
+    nudge_patient_s: float = field(default_factory=lambda: _float("NUDGE_PATIENT_S", 25.0))
+
+    # --- simulated EHR --------------------------------------------------
+    practice_timezone: str = field(default_factory=lambda: _str("PRACTICE_TIMEZONE", "America/Los_Angeles"))
+    # Artificial delay per EHR call, to hear how the agent covers slow lookups.
+    ehr_latency_ms: int = field(default_factory=lambda: _int("EHR_LATENCY_MS", 0))
+
+    # ------------------------------------------------------------------
+    def engine_status(self) -> dict[str, dict]:
+        """Which engines can run with the credentials present."""
+        if self.mock:
+            # GPT-Live's audio runs browser-to-OpenAI, so there is nothing local to simulate.
+            no_mock = {"ready": False, "missing": ["MOCK=0 (GPT-Live has no simulated mode)"]}
+            return {"live": dict(no_mock), "live-claude": dict(no_mock), "cascade": {"ready": True, "missing": []}}
+        live_missing = [] if self.openai_api_key else ["OPENAI_API_KEY"]
+        claude_missing = [] if self.anthropic_api_key_set else ["ANTHROPIC_API_KEY"]
+        eleven_missing = [] if self.elevenlabs_api_key else ["ELEVENLABS_API_KEY"]
+        return {
+            "live": {"ready": not live_missing, "missing": live_missing},
+            "live-claude": {
+                "ready": not (live_missing or claude_missing),
+                "missing": live_missing + claude_missing,
+            },
+            "cascade": {
+                "ready": not (claude_missing or eleven_missing),
+                "missing": claude_missing + eleven_missing,
+            },
+        }
+
+
+_settings: Settings | None = None
+
+
+def get_settings() -> Settings:
+    global _settings
+    if _settings is None:
+        _settings = Settings()
+    return _settings

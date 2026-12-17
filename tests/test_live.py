@@ -1,0 +1,270 @@
+"""The GPT-Live engine, driven through a fake OpenAI client.
+
+No audio is involved on the server side of this engine, so these tests cover what
+it actually does: configure the session, answer delegated tool calls over the
+control connection, relay captions, nudge, and hang up.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+from websockets.exceptions import ConnectionClosedOK
+
+from receptionist.engines.live import LiveCall
+from receptionist.engines.mock import MockBrain
+
+
+class FakeConn:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+        self._inbox: asyncio.Queue = asyncio.Queue()
+
+    def push(self, event: dict) -> None:
+        self._inbox.put_nowait(event)
+
+    async def recv_bytes(self) -> bytes:
+        item = await self._inbox.get()
+        if item is None:
+            raise ConnectionClosedOK(None, None)
+        return json.dumps(item).encode()
+
+    async def send(self, event: dict) -> None:
+        self.sent.append(event)
+        if event["type"] == "session.close":
+            self.push({"type": "session.closed", "event_id": "ev_closed", "reason": "close_requested", "usage": {"seconds": 12}})
+
+    async def close(self) -> None:
+        self._inbox.put_nowait(None)
+
+    def of(self, kind: str) -> list[dict]:
+        return [e for e in self.sent if e["type"] == kind]
+
+
+class FakeOpenAI:
+    def __init__(self, fail: Exception | None = None) -> None:
+        self.conn = FakeConn()
+        self.created: dict | None = None
+        self.attached_to: str | None = None
+        outer = self
+
+        class Manager:
+            async def __aenter__(self_inner):
+                return outer.conn
+
+            async def __aexit__(self_inner, *exc):
+                return False
+
+        class Sideband:
+            def connect(self_inner, *, session_id: str):
+                outer.attached_to = session_id
+                return Manager()
+
+        class Live:
+            sideband = Sideband()
+
+            async def create(self_inner, *, session, transport):
+                if fail is not None:
+                    raise fail
+                outer.created = {"session": session, "transport": transport}
+                return SimpleNamespace(session=SimpleNamespace(id="live_test_1"), transport=SimpleNamespace(type="webrtc", sdp="ANSWER"))
+
+        self.live = Live()
+
+
+class Harness:
+    def __init__(self, app, channel, browser, *, backend="responses", brain=None, fail=None):
+        self.browser = browser
+        self.openai = FakeOpenAI(fail)
+        app.openai = self.openai
+        self.conn = self.openai.conn
+        self.call = LiveCall(app, channel, "(415) 555-0134", backend=backend, brain=brain)
+        browser.call = None  # this engine sends no audio through the app socket
+        self.task: asyncio.Task | None = None
+
+    async def __aenter__(self):
+        self.task = asyncio.ensure_future(self.call.run({"sdp": "OFFER"}))
+        await self.browser.wait_type("ready")
+        await asyncio.sleep(0.02)
+        return self
+
+    async def __aexit__(self, *exc):
+        if not self.call.ended.is_set():
+            await self.call.on_client_json({"type": "hangup"})
+        await asyncio.wait_for(self.task, 3)
+
+    async def until(self, predicate, timeout=2.0):
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not predicate():
+            if asyncio.get_running_loop().time() > deadline:
+                raise AssertionError("condition not reached")
+            await asyncio.sleep(0.005)
+
+    def backend_event(self, delegation_id: str, inner: dict, event_id: str) -> None:
+        self.conn.push({"type": "response.event", "event_id": event_id, "delegation_id": delegation_id, "event": inner})
+
+    def function_call(self, call_id: str, name: str, **args) -> dict:
+        return {"type": "response.output_item.done", "item": {"type": "function_call", "call_id": call_id, "name": name, "arguments": json.dumps(args)}}
+
+
+async def test_session_is_configured_for_voice_plus_delegated_backend(app, channel, browser, settings):
+    async with Harness(app, channel, browser) as h:
+        session = h.openai.created["session"]
+        assert h.openai.created["transport"] == {"type": "webrtc", "sdp": "OFFER"}
+        assert session["model"] == settings.live_model
+        assert "Delegation policy:" in session["instructions"] and "Interruption policy:" in session["instructions"]
+        assert session["input"][0]["role"] == "developer" and "Greet the caller" in session["input"][0]["content"][0]["text"]
+        backend = session["delegation"]["responses"]
+        assert session["delegation"]["type"] == "responses" and backend["model"] == settings.live_backend_model
+        names = {tool["name"] for tool in backend["tools"]}
+        assert {"find_patient", "find_open_slots", "book_appointment", "end_call"} <= names
+        assert all(tool["type"] == "function" and tool["parameters"]["type"] == "object" for tool in backend["tools"])
+        # Caller ID reaches the backend prompt, and the browser gets the SDP answer.
+        assert "(415) 555-0134" in backend["instructions"]
+        assert browser.of("ready")[0]["sdp_answer"] == "ANSWER"
+        assert h.openai.attached_to == "live_test_1"
+
+
+async def test_delegated_tool_calls_are_run_and_returned_in_order(app, channel, browser, ehr):
+    slot = ehr.find_open_slots(appointment_type="cleaning")["slots"][0]["slot_id"]
+    before = len(ehr.appointments)
+    async with Harness(app, channel, browser) as h:
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "offset_ms": 4000, "delegation": {"id": "d1", "type": "delegation", "target": "responses", "response_id": "resp_1"}})
+        h.backend_event("d1", {"type": "response.created", "response": {"id": "resp_1"}}, "ev2")
+        h.backend_event("d1", h.function_call("call_a", "find_patient", last_name="Chen", date_of_birth="1988-03-14"), "ev3")
+        h.backend_event("d1", h.function_call("call_b", "book_appointment", patient_id="P-1001", slot_id=slot, appointment_type="cleaning"), "ev4")
+        h.backend_event("d1", {"type": "response.completed", "response": {"id": "resp_1", "output": []}}, "ev5")
+        await h.until(lambda: h.conn.of("response.create"))
+        outputs = h.conn.of("response.item.create")
+        assert [o["item"]["call_id"] for o in outputs] == ["call_a", "call_b"]
+        assert all(o["item"]["type"] == "function_call_output" for o in outputs)
+        assert json.loads(outputs[0]["item"]["output"])["status"] == "verified"
+        assert json.loads(outputs[1]["item"]["output"])["status"] == "booked"
+        assert len(ehr.appointments) == before + 1
+        # Results first, then exactly one request to continue.
+        kinds = [e["type"] for e in h.conn.sent]
+        assert kinds.index("response.create") > max(i for i, k in enumerate(kinds) if k == "response.item.create")
+        assert len(h.conn.of("response.create")) == 1
+        assert [m["name"] for m in browser.of("tool")] == ["find_patient", "book_appointment"]
+        assert browser.of("ehr"), "the schedule panel is refreshed after a booking"
+
+        # The backend finishes with its note for the voice model; the task is then done.
+        h.backend_event("d1", {"type": "response.created", "response": {"id": "resp_2"}}, "ev6")
+        h.backend_event("d1", {"type": "response.output_text.done", "text": "Booked for Thursday at one thirty."}, "ev7")
+        h.backend_event("d1", {"type": "response.completed", "response": {"id": "resp_2", "output": []}}, "ev8")
+        await h.until(lambda: any(m.get("phase") == "done" for m in browser.of("delegation")))
+        assert browser.of("delegation")[-1]["result"] == "Booked for Thursday at one thirty."
+        assert len(h.conn.of("response.create")) == 1
+
+
+async def test_replayed_events_never_run_a_tool_twice(app, channel, browser):
+    async with Harness(app, channel, browser) as h:
+        call = h.function_call("call_x", "find_open_slots", appointment_type="cleaning")
+        for _ in range(2):  # attaching replays the last few seconds of events
+            h.backend_event("d1", call, "ev_same")
+            h.backend_event("d1", {"type": "response.completed", "response": {"id": "r"}}, "ev_done")
+        h.backend_event("d1", call, "ev_other_id_same_call")
+        await h.until(lambda: h.conn.of("response.create"))
+        await asyncio.sleep(0.05)
+        assert len(browser.of("tool")) == 1 and len(h.conn.of("response.item.create")) == 1
+
+
+async def test_unverified_caller_cannot_reach_a_record_even_if_the_model_tries(app, channel, browser):
+    async with Harness(app, channel, browser) as h:
+        h.backend_event("d1", h.function_call("call_1", "list_appointments", patient_id="P-1003"), "e1")
+        h.backend_event("d1", {"type": "response.completed", "response": {"id": "r"}}, "e2")
+        await h.until(lambda: h.conn.of("response.item.create"))
+        result = json.loads(h.conn.of("response.item.create")[0]["item"]["output"])
+        assert result["error"] == "identity_not_verified"
+
+
+async def test_captions_are_grouped_per_speaker(app, channel, browser):
+    async with Harness(app, channel, browser) as h:
+        def delta(kind, text, start, end, eid):
+            h.conn.push({"type": f"session.{kind}_transcript.delta", "event_id": eid, "delta": text, "start_ms": start, "end_ms": end})
+
+        delta("output", "Thanks for calling", 100, 900, "a")
+        delta("output", " Willow Creek Dental.", 900, 1800, "b")
+        delta("input", "Hi, I need", 2500, 3000, "c")
+        delta("input", " to reschedule.", 3000, 3800, "d")
+        delta("output", "Sure.", 4300, 4600, "e")
+        await h.until(lambda: len(browser.of("caption")) == 5)
+        captions = browser.of("caption")
+        assert captions[0]["id"] == captions[1]["id"] and captions[0]["role"] == "agent"
+        assert captions[2]["id"] == captions[3]["id"] and captions[2]["role"] == "user"
+        assert captions[4]["id"] not in (captions[0]["id"], captions[2]["id"])
+        assert all(c["mode"] == "append" for c in captions)
+
+
+async def test_silence_is_nudged_through_the_control_connection(app, channel, browser):
+    async with Harness(app, channel, browser) as h:
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_start"})
+        await asyncio.sleep(0.3)
+        assert not h.conn.of("session.instructions.append"), "no nudge while the receptionist is speaking"
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_end"})
+        await h.until(lambda: len(h.conn.of("session.instructions.append")) >= 1)
+        first = h.conn.of("session.instructions.append")[0]
+        assert first["delegation_id"] is None and "silent" in first["content"]
+        # The caller answers: the count starts again from the gentle check-in.
+        await h.call.on_client_json({"type": "activity", "who": "user", "event": "speech_start"})
+        h.conn.push({"type": "session.input_transcript.delta", "event_id": "t1", "delta": "Sorry, I'm here.", "start_ms": 9000, "end_ms": 9900})
+        await asyncio.sleep(0.05)
+        assert h.call.nudges.level == 0
+        await h.call.on_client_json({"type": "activity", "who": "user", "event": "speech_end"})
+
+
+async def test_no_nudge_while_backend_work_is_in_flight(app, channel, browser):
+    async with Harness(app, channel, browser) as h:
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "offset_ms": 1, "delegation": {"id": "d1", "type": "delegation", "target": "responses"}})
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_end"})
+        await asyncio.sleep(0.4)
+        assert not h.conn.of("session.instructions.append")
+
+
+async def test_end_call_lets_the_goodbye_finish_then_closes(app, channel, browser):
+    async with Harness(app, channel, browser) as h:
+        h.backend_event("d1", h.function_call("call_end", "end_call", reason="caller finished"), "e1")
+        h.backend_event("d1", {"type": "response.completed", "response": {"id": "r"}}, "e2")
+        await h.until(lambda: h.conn.of("response.create"))
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_start"})
+        await asyncio.sleep(0.1)
+        assert not h.conn.of("session.close"), "still saying goodbye"
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_end"})
+        ended = await browser.wait_type("ended", timeout=3)
+        assert ended["reason"] == "agent ended the call"
+        assert len(h.conn.of("session.close")) == 1
+
+
+async def test_claude_can_be_the_delegate_behind_the_same_voice(app, channel, browser):
+    def script(messages):
+        last = messages[-1]
+        if not isinstance(last["content"], str) and any(b.get("type") == "tool_result" for b in last["content"]):
+            return "Sarah is verified. Her cleaning is Tuesday at ten with Jenna. Ask what she'd like to change.", []
+        return "", [{"type": "tool_use", "id": "tu1", "name": "find_patient", "input": {"last_name": "Chen", "date_of_birth": "1988-03-14"}}]
+
+    brain = MockBrain(script)
+    async with Harness(app, channel, browser, backend="claude", brain=brain) as h:
+        assert h.openai.created["session"]["delegation"] == {"type": "client"}
+        h.conn.push({"type": "session.input_transcript.delta", "event_id": "t1", "delta": "It's Sarah Chen, March fourteenth nineteen eighty-eight.", "start_ms": 5000, "end_ms": 8000})
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "offset_ms": 8100, "delegation": {"id": "item_abc", "type": "delegation", "target": "client"}})
+        await h.until(lambda: h.conn.of("session.commentary.append"))
+        note = h.conn.of("session.commentary.append")[0]
+        assert note["delegation_id"] == "item_abc" and note["content"].startswith("Sarah is verified")
+        assert "Caller: It's Sarah Chen" in brain.calls[0][-1]["content"]
+        assert [m["name"] for m in browser.of("tool")] == ["find_patient"]
+        assert "P-1001" in h.call.ctx.verified
+
+
+async def test_failure_to_create_the_session_is_reported_clearly(app, channel, browser):
+    class Denied(Exception):
+        status_code = 404
+        message = "model not found"
+
+    h = Harness(app, channel, browser, fail=Denied())
+    await asyncio.wait_for(h.call.run({"sdp": "OFFER"}), 2)
+    error = browser.of("error")[0]["message"]
+    assert "gpt-live" in error and "model access" in error
+    assert browser.of("ended")
