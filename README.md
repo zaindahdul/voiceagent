@@ -79,7 +79,8 @@ Browser test page ── WebRTC audio ──────────────
   what to hand back). The cascade prompt carries both halves.
 - **Written text is turned into speakable text in one place**, `normalize.py`, before
   any of it reaches a voice: numbers, dates, times, phone numbers, emails and web
-  addresses become plain words, and unit symbols are dropped. It is a pass of
+  addresses become plain words, and unit symbols are said as the word ("$129" is
+  "one hundred twenty-nine dollars", "40%" is "forty percent"). It is a pass of
   precompiled patterns, tens of microseconds a sentence. Spoken as written, the
   voice's "(415) 555-0142" was heard as "four fifteen five four two"; normalized, it
   was heard exactly.

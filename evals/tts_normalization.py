@@ -8,8 +8,8 @@ receptionist.normalize.normalize(), and each recording is played to two listener
     scribe   ElevenLabs Scribe (what the cascade engine hears with)
 
 A rendering passes with a listener when the transcript carries what the sentence means
-(the digits, the month, the parts of the address, in order) and none of the unit words
-that must never be voiced. Comparing "as written" with "normalized" shows what the
+(the digits, the month, the unit as a word, the parts of the address, in order) and none
+of the things that must not be voiced (a symbol's name, "https"). Comparing "as written" with "normalized" shows what the
 preprocessing step buys, case by case.
 
     python evals/tts_normalization.py                 # every case, both listeners
@@ -71,10 +71,10 @@ CASES = [
     Case("email", "My address is amara.okonkwo95@gmail.com.", ["amara", "okonkwo", "95", "gmail", "com"]),
     Case("url", "The forms are at https://www.willowcreekdental.com/new-patients.", ["willowcreekdental", "com", "new", "patients"], never=["https", "www"]),
     Case("url", "You can pay at willowcreekdental.com/billing.", ["willowcreekdental", "com", "billing"]),
-    Case("unit symbol", "The exam is $129 and the plan is $39.50 a month.", ["129", "3950"], never=["dollar", "dollars", "cents"]),
-    Case("unit symbol", "Humidity was 45% and it was 72\u00b0F outside.", ["45", "72"], never=["percent", "degrees", "degree", "fahrenheit"]),
-    Case("unit symbol", "The usual amount is 500mg, and we are in suite #3.", ["500", "3"], never=["milligrams", "milligram", "mg", "number", "hashtag", "pound"]),
-    Case("mixed", "Amara Okonkwo, born 6/2/1995, phone 415-555-0199, owes $129.", ["june", "21995", "4155550199", "129"], never=["dollar", "dollars"]),
+    Case("unit symbol", "The exam is $129 and the plan is $39.50 a month.", ["129", "dollars", "39", "dollars", "50", "cents"], never=["sign"]),
+    Case("unit symbol", "It is 40% off, and it was 72\u00b0F outside.", ["40", "percent", "72", "degrees", "fahrenheit"], never=["sign", "symbol"]),
+    Case("unit symbol", "The usual amount is 500mg, and we are in suite #3.", ["500", "milligrams", "number", "3"], never=["hashtag", "sign", "mg"]),
+    Case("mixed", "Amara Okonkwo, born 6/2/1995, phone 415-555-0199, owes $129.", ["june", "21995", "4155550199", "129", "dollars"]),
 ]
 
 
@@ -103,6 +103,12 @@ def spoken_tokens(text: str) -> list[str]:
     Words that only stand for punctuation in an address ("dot", "at", "slash") are dropped.
     """
     text = text.lower().replace("\u2019", "'")
+    text = re.sub(r"\$\s?(\d[\d,]*)\.(\d{2})\b", r"\1 dollars \2 cents", text)
+    text = re.sub(r"\$\s?(\d[\d,]*(?:\.\d+)?)", r"\1 dollars", text)
+    text = re.sub(r"(\d)\s?%", r"\1 percent", text)
+    text = re.sub(r"(\d)\s?\u00b0\s?f\b", r"\1 degrees fahrenheit", text)
+    text = re.sub(r"(\d)\s?mg\b", r"\1 milligrams", text)
+    text = re.sub(r"#\s?(\d)", r"number \1", text)
     text = re.sub(r"(\d)(?:st|nd|rd|th)\b", r"\1", text)
     text = re.sub(r"(?<=\d)[,.:/\-](?=\d)", "", text)  # 1,250,000  2:30  11/2/1975  415-555-0158
     raw = re.findall(r"[a-z']+|\d+", text.replace("-", " "))

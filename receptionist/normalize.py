@@ -17,8 +17,9 @@ What it does
   times          "2:30 PM" -> "two thirty PM", "17:00" -> "five PM"
   phone numbers  digit by digit, in groups: "four one five, five five five, zero one five eight"
   emails, URLs   said the way people say them: "front dot desk at example dot com"
-  unit symbols   dropped, never voiced: currency signs, %, degrees, # and unit abbreviations
-                 attached to a number ("$129" -> "one hundred twenty-nine", "500mg" -> "five hundred")
+  unit symbols   said as the word, after the number: "$129" -> "one hundred twenty-nine dollars",
+                 "40%" -> "forty percent", "72\u00b0F" -> "seventy-two degrees Fahrenheit",
+                 "500mg" -> "five hundred milligrams". The symbol itself is never voiced.
   markup         formatting marks, emoji, bracketed stage directions and hidden blocks are removed
 """
 
@@ -194,13 +195,35 @@ _MERIDIEM = re.compile(r"\b([ap])\.m\b\.?", re.I)
 _CLOCK = re.compile(r"(?<![\w:])(\d{1,2}):(\d{2})(?::\d{2})?(?:\s*([AaPp][Mm])\b)?(?![\w:])")
 _HOUR = re.compile(r"\b(\d{1,2})\s*([AaPp][Mm])\b")
 
-_MONEY = re.compile(r"[$\u20AC\u00A3\u00A5\u20B9]\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{2}))?(?![\d.])")
-# Unit marks that follow a number: never voiced.
+# Unit symbols are said as words, with the number first: "$129" is "... dollars", not "dollar sign".
+# (singular, plural, minor singular, minor plural)
+_CURRENCY = {
+    "$": ("dollar", "dollars", "cent", "cents"),
+    "\u20AC": ("euro", "euros", "cent", "cents"),
+    "\u00A3": ("pound", "pounds", "penny", "pence"),
+    "\u00A5": ("yen", "yen", "", ""),
+    "\u20B9": ("rupee", "rupees", "paisa", "paise"),
+}
+_UNIT_WORDS = {
+    "%": ("percent", "percent"), "\u2030": ("per thousand", "per thousand"), "\u00A2": ("cent", "cents"),
+    "mg": ("milligram", "milligrams"), "mcg": ("microgram", "micrograms"), "\u00B5g": ("microgram", "micrograms"),
+    "kg": ("kilogram", "kilograms"), "ml": ("milliliter", "milliliters"), "cm": ("centimeter", "centimeters"),
+    "mm": ("millimeter", "millimeters"), "km": ("kilometer", "kilometers"), "lb": ("pound", "pounds"), "lbs": ("pound", "pounds"),
+    "oz": ("ounce", "ounces"), "khz": ("kilohertz", "kilohertz"), "hz": ("hertz", "hertz"),
+    "gb": ("gigabyte", "gigabytes"), "mb": ("megabyte", "megabytes"), "kb": ("kilobyte", "kilobytes"),
+}  # fmt: skip
+_DEGREE_SCALES = {"C": " Celsius", "F": " Fahrenheit", "K": " Kelvin"}
+_MONEY_SIGN = r"[$\u20AC\u00A3\u00A5\u20B9]"
+_MONEY_SCALED = re.compile(rf"({_MONEY_SIGN})\s?(\d[\d,]*(?:\.\d+)?)\s?(thousand|million|billion|trillion)\b", re.I)
+_MONEY = re.compile(rf"({_MONEY_SIGN})\s?(\d{{1,3}}(?:,\d{{3}})+|\d+)(?:\.(\d{{2}}))?(?!\d|\.\d)")
+_MONEY_RANGE = re.compile(rf"({_MONEY_SIGN})\s?(\d[\d,]*)\s?[-\u2013]\s?\1?\s?(\d[\d,]*)(?!\d|\.\d)")  # $20-$30
 _UNIT_AFTER = re.compile(
-    r"(?<=\d)\s?(?:%|\u2030|\u00B0\s?[CFK]?(?![A-Za-z])|\u00A2|[$\u20AC\u00A3\u00A5\u20B9]"
+    rf"(\d[\d,]*(?:\.\d+)?)\s?(%|\u2030|\u00A2|{_MONEY_SIGN}|\u00B0\s?[CFK]?(?![A-Za-z])"
     r"|(?:mg|mcg|\u00B5g|kg|mL|ml|cm|mm|km|lbs?|oz|kHz|Hz|GB|MB|KB)(?![A-Za-z]))"
 )
-_UNIT_LOOSE = re.compile(r"[$\u20AC\u00A3\u00A5\u20B9\u00A2%\u2030\u00B0#\u2122\u00AE\u00A9\u00A7\u00B6\u2020\u2021\u2022]")
+_NUMBER_SIGN = re.compile(r"#(?=\d)")
+# Symbols with nothing sensible to say on their own.
+_UNIT_LOOSE = re.compile(r"[$\u20AC\u00A3\u00A5\u20B9\u00A2\u2030\u00B0#\u2122\u00AE\u00A9\u00A7\u00B6\u2020\u2021\u2022]")
 _MARKUP = re.compile(r"[*_`~|^=<>\\]+")
 _EQUALS = re.compile(r"(?<=\d)\s*=\s*(?=\d)")
 _TIME_RANGE = re.compile(
@@ -274,11 +297,27 @@ def _day_month(m: re.Match) -> str:
 
 
 def _money(m: re.Match) -> str:
-    cents = m[2]
-    spoken = _quantity(m[1])
-    if cents and int(cents):
-        spoken += " " + (f"oh {number_words(int(cents))}" if int(cents) < 10 else number_words(int(cents)))
-    return spoken
+    one, many, minor_one, minor_many = _CURRENCY[m[1]]
+    whole, cents = int(m[2].replace(",", "")), int(m[3] or 0)
+    if cents and not minor_many:  # a currency with no smaller unit: read the decimals as written
+        return f"{_quantity(m[2], m[3])} {many}"
+    small = f"{number_words(cents)} {minor_one if cents == 1 else minor_many}"
+    if whole == 0 and cents:
+        return small
+    spoken = f"{number_words(whole)} {one if whole == 1 else many}"
+    return f"{spoken} and {small}" if cents else spoken
+
+
+def _unit_after(m: re.Match) -> str:
+    """ "40%" -> "40 percent": the number stays for the number rules, the symbol becomes its word."""
+    number, symbol = m[1], m[2]
+    single = number.replace(",", "") in ("1", "1.0")
+    if symbol.startswith("\u00B0"):
+        return f"{number} {'degree' if single else 'degrees'}{_DEGREE_SCALES.get(symbol[-1], '')}"
+    if symbol in _CURRENCY:
+        return f"{number} {_CURRENCY[symbol][0 if single else 1]}"
+    one, many = _UNIT_WORDS[symbol.lower()]
+    return f"{number} {one if single else many}"
 
 
 def _integer(m: re.Match) -> str:
@@ -327,9 +366,13 @@ def normalize(text: str) -> str:
     t = _CLOCK.sub(lambda m: _time_words(int(m[1]), int(m[2]), (m[3] or "").upper()), t)
     t = _HOUR.sub(lambda m: f"{number_words(int(m[1]))} {m[2].upper()}", t)
 
-    # Unit symbols are dropped, never voiced.
+    # Unit symbols become the word, after the number.
+    t = _MONEY_SCALED.sub(lambda m: f"{m[2]} {m[3]} {_CURRENCY[m[1]][1]}", t)
+    t = _MONEY_RANGE.sub(lambda m: f"{m[2]} to {m[3]} {_CURRENCY[m[1]][1]}", t)
     t = _MONEY.sub(_money, t)
-    t = _UNIT_AFTER.sub("", t)
+    t = _UNIT_AFTER.sub(_unit_after, t)
+    t = _NUMBER_SIGN.sub("number ", t)
+    t = t.replace("%", " percent ")
     t = _UNIT_LOOSE.sub("", t)
     t = _EQUALS.sub(" equals ", t)
     t = _MARKUP.sub(" ", t)

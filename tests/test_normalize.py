@@ -77,14 +77,20 @@ def test_emails_and_urls_are_said_the_way_people_say_them():
     ])
 
 
-def test_unit_symbols_are_dropped_and_never_voiced():
+def test_unit_symbols_are_said_as_words_after_the_number():
     check([
-        ("That's $129, or $39.50 a month.", "That's one hundred twenty-nine, or thirty-nine fifty a month."),
-        ("$1,250.75 or $5", "one thousand two hundred fifty seventy-five or five"),
-        ("The fee is 50\u20ac or \u00a340.", "The fee is fifty or forty."),
-        ("Humidity was 45% and it was 72\u00b0F in suite #3.", "Humidity was forty-five and it was seventy-two in suite three."),
-        ("Take 500mg or 10 ml, about 5 kg.", "Take five hundred or ten, about five."),
+        ("That's $129, or $39.50 a month.", "That's one hundred twenty-nine dollars, or thirty-nine dollars and fifty cents a month."),
+        ("It comes to $129.", "It comes to one hundred twenty-nine dollars."),
+        ("$1,250.75 or $5", "one thousand two hundred fifty dollars and seventy-five cents or five dollars"),
+        ("$1 and 1%, $0.50, $0.01", "one dollar and one percent, fifty cents, one cent"),
+        ("$3.5 million, or $20-$30 a visit", "three point five million dollars, or twenty to thirty dollars a visit"),
+        ("40% off; what % is that?", "forty percent off; what percent is that?"),
+        ("The fee is 50\u20ac or \u00a340, \u00a32.50.", "The fee is fifty euros or forty pounds, two pounds and fifty pence."),
+        ("Humidity was 45% and it was 72\u00b0F in suite #3.", "Humidity was forty-five percent and it was seventy-two degrees Fahrenheit in suite number three."),
+        ("1\u00b0 warmer, 20 \u00b0C", "one degree warmer, twenty degrees Celsius"),
+        ("Take 500mg or 10 ml, about 5 kg, 1 mg, 16oz.", "Take five hundred milligrams or ten milliliters, about five kilograms, one milligram, sixteen ounces."),
     ])
+    # The symbol itself is never left for the voice to read.
     for symbol in "$\u20ac\u00a3%\u00b0#":
         assert symbol not in normalize(f"a {symbol}5 b 5{symbol} c {symbol} d")
 
