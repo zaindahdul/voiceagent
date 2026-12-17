@@ -31,8 +31,15 @@ cp .env.example .env                 # then add keys (see below)
 python -m receptionist
 ```
 
-Open <http://localhost:8000>, pick an engine, press **Start call**, and talk.
-Headphones give the cleanest interruptions; open speakers work too.
+The page opens in your browser at <http://localhost:8000>. Pick an engine, press
+**Start call**, and talk. Headphones give the cleanest interruptions; open speakers
+work too.
+
+`python -m receptionist` works from any Python: if the one on your PATH does not
+have the packages (a common slip on Windows, where the virtual environment is easy
+to forget to activate), it starts itself again with the project's `.venv`. If
+something else already holds port 8000 it says so; use `--port 8001`. Pass
+`--no-browser` to stop it opening the page.
 
 Keys, in `.env`:
 
@@ -41,7 +48,7 @@ Keys, in `.env`:
   `ant auth login` once (browser sign-in, no key to manage) or set `ANTHROPIC_API_KEY`.
 
 The page shows which engines are ready and what is missing. No keys at all?
-`MOCK=1 python -m receptionist` runs the cascade engine with simulated providers
+`python -m receptionist --mock` runs the cascade engine with simulated providers
 (you hear beeps), which is enough to see the turn-taking work.
 
 ### Or host it as a link (Vercel)

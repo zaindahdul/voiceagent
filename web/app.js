@@ -45,44 +45,103 @@ function log(message, level) {
   $("log").prepend(row);
 }
 
+const ENGINE_NAMES = { live: "GPT-Live", "live-claude": "GPT-Live + Claude", cascade: "Cascade" };
+const engineName = (item) => ENGINE_NAMES[item.id] || item.label;
+
+// One line on what an engine is, or on what it still needs before it can place a call.
+function describeEngine(item) {
+  if (!item.ready) {
+    if (config.mock) return engineName(item) + " is not available in mock mode: its audio runs straight between the browser and OpenAI.";
+    return engineName(item) + " needs " + item.missing.join(" and ") + " in " + config.keys_location + ".";
+  }
+  const details = {
+    live: "OpenAI's full-duplex voice model. Lookups are delegated to " + config.models.live_backend + ".",
+    "live-claude": "OpenAI's full-duplex voice model. Lookups are delegated to " + config.models.claude + ".",
+    cascade: "Speech-to-text, then " + config.models.claude + ", then an ElevenLabs voice. Turn-taking is handled by this app.",
+  };
+  return details[item.id] || item.label;
+}
+
 function renderEngines() {
   const box = $("engines");
   box.replaceChildren();
-  const details = {
-    live: "OpenAI's full-duplex voice model. Lookups are delegated to " + config.models.live_backend + ".",
-    "live-claude": "Same voice model. Lookups are delegated to " + config.models.claude + ".",
-    cascade: "Speech-to-text, then " + config.models.claude + ", then an ElevenLabs voice. Turn-taking is handled here.",
-  };
   for (const item of config.engines) {
-    const button = el("button", "engine");
+    const button = el("button", "engine", engineName(item));
     button.type = "button";
     button.setAttribute("role", "radio");
     button.dataset.engine = item.id;
     button.setAttribute("aria-disabled", String(!item.ready));
-    const text = el("span");
-    text.append(el("strong", "", item.label), el("small", "", item.ready ? details[item.id] : "Needs " + item.missing.join(" and ") + " in " + config.keys_location));
-    button.append(text);
-    button.addEventListener("click", () => item.ready && !call && selectEngine(item.id));
+    button.title = describeEngine(item);
+    button.addEventListener("click", () => {
+      if (item.ready && !call) selectEngine(item.id);
+      else if (!item.ready) $("engine-hint").textContent = describeEngine(item);
+    });
     box.append(button);
   }
   const firstReady = config.engines.find((item) => item.ready);
   selectEngine(firstReady ? firstReady.id : null);
-  if (!firstReady) {
-    banner("No engine is ready yet. Add your API keys to " + config.keys_location + (config.hosted ? " and redeploy." : " and restart the server."), "error");
-  }
+  renderSetup(!firstReady);
 }
 
 function selectEngine(id) {
   engine = id;
   for (const button of $("engines").children) button.setAttribute("aria-checked", String(button.dataset.engine === id));
   $("call").disabled = !id;
+  const item = config.engines.find((candidate) => candidate.id === id);
+  $("engine-hint").textContent = item ? describeEngine(item) : "";
+}
+
+// With no keys at all the Start button can do nothing, so say what to do instead.
+function renderSetup(needed) {
+  const box = $("setup");
+  box.hidden = !needed;
+  if (!needed) return;
+  const list = el("ul");
+  for (const item of config.engines) {
+    const row = el("li");
+    row.append(el("strong", "", engineName(item)), el("span", "muted", "needs " + item.missing.join(" and ")));
+    list.append(row);
+  }
+  const how = el("p");
+  if (config.hosted) {
+    how.append("Add them to " + config.keys_location + ", then redeploy.");
+  } else {
+    how.append("Put a key in ", el("code", "", ".env"), " in the project folder, then stop the server and start it again.");
+  }
+  box.replaceChildren(el("h2", "", "Add an API key to place a call"), el("p", "muted", "The page is running, but no engine has the keys it needs yet. One engine is enough."), list, how);
+  if (!config.hosted) {
+    const mock = el("p", "muted");
+    mock.append("No keys to hand? ", el("code", "", "python -m receptionist --mock"), " runs the whole page with simulated voices.");
+    box.append(mock);
+  }
+  $("transcript").querySelector(".empty").textContent = "Nothing to call yet. Once an engine is ready, start a call here and say hello.";
+}
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// "1988-03-14" -> "Mar 14, 1988": the way a caller would say it.
+function shortDate(iso) {
+  const parts = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || "");
+  return parts ? MONTHS[parts[2] - 1] + " " + Number(parts[3]) + ", " + parts[1] : iso;
+}
+
+// "2026-12-21T13:00-08:00" -> "Mon Dec 21, 1 PM". Read off the practice's own clock
+// as written, so the time shown does not depend on this computer's time zone.
+function shortWhen(start, fallback) {
+  const parts = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(start || "");
+  if (!parts) return fallback;
+  const [year, month, day, hour, minute] = parts.slice(1).map(Number);
+  const weekday = WEEKDAYS[new Date(Date.UTC(year, month - 1, day)).getUTCDay()];
+  const time = (hour % 12 || 12) + (minute ? ":" + String(minute).padStart(2, "0") : "") + (hour < 12 ? " AM" : " PM");
+  return weekday + " " + MONTHS[month - 1] + " " + day + ", " + time;
 }
 
 function renderCast(patients) {
   $("cast").replaceChildren(
     ...patients.map((p) => {
       const row = el("tr");
-      row.append(el("td", "", p.name), el("td", "", "born " + p.date_of_birth), el("td", "", p.phone));
+      row.append(el("td", "", p.name), el("td", "", "born " + shortDate(p.date_of_birth)), el("td", "", p.phone));
       return row;
     }),
   );
@@ -100,14 +159,18 @@ function renderCast(patients) {
 }
 
 function renderSchedule(ehr) {
+  const firstLook = scheduleSeen.size === 0; // nothing to compare with yet, so nothing has "changed"
   const rows = ehr.appointments.map((a) => {
     const row = el("tr", a.status === "cancelled" ? "cancelled" : "");
     const signature = a.when + "|" + a.status + "|" + a.provider;
-    if (scheduleSeen.size && scheduleSeen.get(a.appointment_id) !== signature) row.classList.add("changed");
+    if (!firstLook && scheduleSeen.get(a.appointment_id) !== signature) row.classList.add("changed");
     scheduleSeen.set(a.appointment_id, signature);
-    const when = el("td", "", a.when);
+    const when = el("td", "", shortWhen(a.start, a.when));
+    when.title = a.when;
     if (a.status === "cancelled") when.append(el("span", "tag", "cancelled"));
-    row.append(when, el("td", "", a.patient), el("td", "", a.description), el("td", "", a.provider));
+    const provider = el("td", "", a.provider.split(",")[0]);
+    provider.title = a.provider;
+    row.append(when, el("td", "", a.patient), el("td", "", a.description), provider);
     return row;
   });
   $("schedule").replaceChildren(...rows);
@@ -121,17 +184,34 @@ function renderSchedule(ehr) {
 
 const bubbles = new Map();
 
-function caption(msg) {
+// The conversation follows new lines down the page, unless the reader has scrolled up to look back.
+function followTranscript(change) {
   const box = $("transcript");
-  const empty = box.querySelector(".empty");
-  if (empty) empty.remove();
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  change(box);
+  if (atEnd) box.scrollTop = box.scrollHeight;
+}
+
+function addToTranscript(node) {
+  followTranscript((box) => {
+    const empty = box.querySelector(".empty");
+    if (empty) empty.remove();
+    box.append(node);
+  });
+}
+
+function caption(msg) {
+  followTranscript(() => writeCaption(msg));
+}
+
+function writeCaption(msg) {
   let bubble = bubbles.get(msg.id);
   if (!bubble) {
     if (msg.dismissed && !msg.text) return;
     bubble = el("div", "bubble " + msg.role);
     bubble.append(el("span", "who", msg.role === "user" ? "Caller" : config.agent), el("span", "text"));
     bubbles.set(msg.id, bubble);
-    box.append(bubble);
+    addToTranscript(bubble);
   }
   const text = bubble.querySelector(".text");
   text.textContent = msg.mode === "append" ? text.textContent + msg.text : msg.text;
@@ -149,22 +229,24 @@ function caption(msg) {
     note("not treated as a turn");
   }
   if (msg.interrupted) note("\u2702 interrupted here; the rest was never spoken");
-  box.scrollTop = box.scrollHeight;
+}
+
+// A lookup or booking, shown in the conversation at the moment it happened:
+// one line (what, outcome, how long), which opens to the full request and answer.
+function toolRow(className, name, outcome, ms, detail) {
+  const row = el("details", "tool " + className);
+  const head = el("summary", "tool-head");
+  head.append(el("span", "tool-name", name), el("span", "outcome", outcome), el("span", "ms", ms));
+  row.append(head, el("pre", "", detail));
+  addToTranscript(row);
 }
 
 function addTool(msg) {
-  const box = $("tools");
-  const empty = box.querySelector(".empty");
-  if (empty) empty.remove();
-  const card = el("div", "tool" + (msg.ok ? "" : " failed"));
-  const head = el("div", "tool-head");
-  head.append(el("span", "", msg.name), el("span", "ms", Math.round(msg.ms) + " ms"));
-  const summary = msg.result.error
+  const outcome = msg.result.error
     ? "\u26A0 " + msg.result.error + ": " + (msg.result.message || "")
     : msg.result.status || (msg.result.slots ? msg.result.slots.length + " opening(s)" : "ok");
-  card.append(head, el("code", "", JSON.stringify(msg.args)), el("div", "outcome", summary));
-  card.title = JSON.stringify(msg.result, null, 1);
-  box.prepend(card);
+  const detail = "asked\n" + JSON.stringify(msg.args, null, 1) + "\n\nanswered\n" + JSON.stringify(msg.result, null, 1);
+  toolRow(msg.ok ? "" : "failed", msg.name, outcome, Math.round(msg.ms) + " ms", detail);
 }
 
 function addDelegation(msg) {
@@ -173,14 +255,8 @@ function addDelegation(msg) {
     log("Voice model handed the request to the " + (msg.target === "client" ? "Claude" : "GPT") + " backend.");
     return;
   }
-  const box = $("tools");
-  const empty = box.querySelector(".empty");
-  if (empty) empty.remove();
-  const card = el("div", "tool delegation");
-  const head = el("div", "tool-head");
-  head.append(el("span", "", "Backend answer"), el("span", "ms", (msg.ms == null ? "?" : msg.ms) + " ms"));
-  card.append(head, el("div", "outcome", msg.result || "(no text)"));
-  box.prepend(card);
+  const answer = msg.result || "(no text)";
+  toolRow("delegation", "backend answer", answer, (msg.ms == null ? "?" : msg.ms) + " ms", answer);
 }
 
 function renderLatency() {
@@ -190,6 +266,7 @@ function renderLatency() {
   $("latency-median").textContent = values.length ? Math.round(sorted[Math.floor(sorted.length / 2)]).toLocaleString() : "\u2013";
   $("latency-max").textContent = values.length ? Math.round(sorted[sorted.length - 1]).toLocaleString() : "\u2013";
   $("latency-count").textContent = String(values.length);
+  $("latency-last").parentElement.classList.toggle("waiting", !values.length);
 
   const scale = Math.max(1500, ...values);
   const shown = latencies.slice(-24);
@@ -514,6 +591,7 @@ class Call {
       .map(([role, name]) => role + ": " + name)
       .join("  \u00B7  ");
     $("say-form").hidden = !(config.mock && !this.live);
+    addToTranscript(el("div", "note", "Call started on " + (ENGINE_NAMES[this.engine] || this.engine)));
     log("Call " + msg.call_id + " started on " + this.engine + ".");
   }
 
@@ -541,6 +619,7 @@ class Call {
     $("say-form").hidden = true;
     setStatus("idle", "Not connected");
     setFloor("idle");
+    if (this.callId) addToTranscript(el("div", "note", "Call ended"));
     log("Call ended: " + (reason || "done") + ".");
     call = null;
     $("call").textContent = "Start call";

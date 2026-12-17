@@ -82,7 +82,8 @@ def main() -> int:
             page.press("#say-input", "Enter")
             page.wait_for_function("document.querySelector('#status').dataset.state === 'idle'", timeout=20000)
             print("agent hung up after goodbye")
-            print("event log:", " | ".join(page.locator('#log div').all_inner_texts()[:6]))
+            # The log is folded away on the page, so read its text rather than what is visible.
+            print("event log:", " | ".join(page.locator('#log div').all_text_contents()[:6]))
             browser.close()
     except Exception as err:  # report, then show what the page complained about
         problems.append(f"check failed: {type(err).__name__}: {err}")
