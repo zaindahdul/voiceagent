@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>AI receptionist test bench</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <style>
+      .gate { max-width: 380px; margin: 18vh auto 0; padding: 0 20px; }
+      .gate p { margin-top: 6px; }
+      .gate form { display: flex; gap: 8px; margin-top: 14px; }
+      .gate .error { color: var(--critical); font-size: 13px; margin-top: 10px; }
+    </style>
+  </head>
+  <body>
+    <main class="gate">
+      <div class="card">
+        <h1>AI receptionist test bench</h1>
+        <p class="muted">Enter the access code you were sent to open the demo.</p>
+        <form method="get" action="/">
+          <input type="text" name="code" aria-label="Access code" placeholder="Access code" autocomplete="off" autofocus required />
+          <button class="primary" type="submit">Open</button>
+        </form>
+        <p class="error" id="error" role="alert" hidden>That code didn't match. Check the link or code you were sent.</p>
+      </div>
+    </main>
+    <script>
+      // The server sends this page back when the code in the address was wrong.
+      if (new URLSearchParams(location.search).has("code")) document.getElementById("error").hidden = false;
+    </script>
+  </body>
+</html>

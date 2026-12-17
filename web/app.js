@@ -60,14 +60,16 @@ function renderEngines() {
     button.dataset.engine = item.id;
     button.setAttribute("aria-disabled", String(!item.ready));
     const text = el("span");
-    text.append(el("strong", "", item.label), el("small", "", item.ready ? details[item.id] : "Needs " + item.missing.join(" and ") + " in .env"));
+    text.append(el("strong", "", item.label), el("small", "", item.ready ? details[item.id] : "Needs " + item.missing.join(" and ") + " in " + config.keys_location));
     button.append(text);
     button.addEventListener("click", () => item.ready && !call && selectEngine(item.id));
     box.append(button);
   }
   const firstReady = config.engines.find((item) => item.ready);
   selectEngine(firstReady ? firstReady.id : null);
-  if (!firstReady) banner("No engine is ready yet. Add your API keys to .env and restart the server.", "error");
+  if (!firstReady) {
+    banner("No engine is ready yet. Add your API keys to " + config.keys_location + (config.hosted ? " and redeploy." : " and restart the server."), "error");
+  }
 }
 
 function selectEngine(id) {
@@ -249,8 +251,12 @@ class Call {
     this.stopped = false;
   }
 
+  get connected() {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
   send(message) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(message));
+    if (this.connected) this.ws.send(JSON.stringify(message));
   }
 
   async start() {
@@ -262,7 +268,7 @@ class Call {
     this.ws.binaryType = "arraybuffer";
     await new Promise((resolve, reject) => {
       this.ws.addEventListener("open", resolve, { once: true });
-      this.ws.addEventListener("error", () => reject(new Error("Could not reach the local server.")), { once: true });
+      this.ws.addEventListener("error", () => reject(new Error("Could not reach the server.")), { once: true });
     });
     this.ws.addEventListener("message", (event) => this.onMessage(event));
     this.ws.addEventListener("close", () => this.stop("Disconnected"));
@@ -450,6 +456,10 @@ class Call {
         banner(msg.message, "error");
         log(msg.message, "error");
         break;
+      case "notice":
+        banner(msg.message, "info");
+        log(msg.message);
+        break;
       case "ended":
         this.stop(msg.reason);
         break;
@@ -544,14 +554,18 @@ $("call").addEventListener("click", async () => {
   }
 });
 
+// During a call the schedule buttons go over the call's own connection, so they
+// reach the same server instance as the call (a hosted deployment may run several).
 $("reset").addEventListener("click", async () => {
   scheduleSeen.clear();
-  renderSchedule(await (await fetch("/api/ehr/reset", { method: "POST" })).json());
+  if (call && call.connected) call.send({ type: "ehr", action: "reset" }); // answered with an "ehr" message
+  else renderSchedule(await (await fetch("/api/ehr/reset", { method: "POST" })).json());
   log("Schedule reset to its starting state.");
 });
 
 $("conflict").addEventListener("click", async () => {
-  await fetch("/api/ehr/conflict", { method: "POST" });
+  if (call && call.connected) call.send({ type: "ehr", action: "conflict" });
+  else await fetch("/api/ehr/conflict", { method: "POST" });
   log("The next booking attempt will find its time was just taken.");
 });
 
@@ -563,7 +577,16 @@ $("say-form").addEventListener("submit", (event) => {
 });
 
 async function init() {
-  config = await (await fetch("/api/config")).json();
+  const response = await fetch("/api/config");
+  if (response.status === 401) {
+    location.replace("/"); // the access code is missing or has expired: back to the code prompt
+    return;
+  }
+  config = await response.json();
+  if (config.call_limit) {
+    $("call-limit").textContent = "This demo ends each call after " + config.call_limit + ". Start another to carry on.";
+    $("call-limit").hidden = false;
+  }
   $("practice").textContent = config.practice;
   document.title = config.practice + " \u00B7 AI receptionist test bench";
   renderEngines();

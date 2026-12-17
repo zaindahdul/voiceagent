@@ -7,6 +7,7 @@ here so a reviewer can tune it without reading the engines.
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -50,6 +51,16 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _hosted() -> bool:
+    """HOSTED=1 is set by main.py, the entry point a serverless host (Vercel) imports."""
+    return _bool("HOSTED", False)
+
+
+def _default_log_dir() -> Path:
+    # A serverless host only lets the app write to its temp directory.
+    return Path(tempfile.gettempdir()) / "receptionist-calls" if _hosted() else ROOT / "logs" / "calls"
+
+
 def _anthropic_credentials_present() -> bool:
     if _str("ANTHROPIC_API_KEY") or _str("ANTHROPIC_AUTH_TOKEN"):
         return True
@@ -66,10 +77,21 @@ class Settings:
     # --- server ---------------------------------------------------------
     host: str = field(default_factory=lambda: _str("HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: _int("PORT", 8000))
-    log_dir: Path = field(default_factory=lambda: Path(_str("LOG_DIR", str(ROOT / "logs" / "calls"))))
+    log_dir: Path = field(default_factory=lambda: Path(_str("LOG_DIR", str(_default_log_dir()))))
     # MOCK=1 swaps every paid provider for a local fake (beeps instead of a voice).
     # Used by the test-suite and for poking at the UI without keys.
     mock: bool = field(default_factory=lambda: _bool("MOCK", False))
+
+    # --- hosting (a shared link instead of localhost) -------------------
+    hosted: bool = field(default_factory=_hosted)
+    # When set, the page, its API and the call socket are only open to a browser
+    # that has presented this code (typed in, or as a link ending in ?code=...).
+    # The server holds the API keys, so a public deployment should always set it.
+    access_code: str = field(default_factory=lambda: _str("ACCESS_CODE"))
+    # End each call cleanly after this many seconds (0 = no limit). Serverless hosts
+    # close a connection at a fixed age (300 s on Vercel's Hobby plan), which would
+    # otherwise cut the caller off mid-sentence with no explanation.
+    max_call_seconds: int = field(default_factory=lambda: _int("MAX_CALL_SECONDS", 270 if _hosted() else 0))
 
     # --- credentials ----------------------------------------------------
     openai_api_key: str = field(default_factory=lambda: _str("OPENAI_API_KEY"))
@@ -134,6 +156,11 @@ class Settings:
     ehr_latency_ms: int = field(default_factory=lambda: _int("EHR_LATENCY_MS", 0))
 
     # ------------------------------------------------------------------
+    @property
+    def keys_location(self) -> str:
+        """Where a missing API key should be added, for messages shown on the page."""
+        return "the host's environment variables" if self.hosted else ".env"
+
     def engine_status(self) -> dict[str, dict]:
         """Which engines can run with the credentials present."""
         if self.mock:

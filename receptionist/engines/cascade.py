@@ -292,7 +292,7 @@ class CascadeCall(CallSession):
     async def _on_client(self, msg: dict) -> None:
         kind = msg.get("type")
         if kind == "hangup":
-            await self._end("caller hung up")
+            await self._end(str(msg.get("reason") or "caller hung up"))
         elif kind == "latency":
             self.record_latency(float(msg.get("ms") or 0))
         elif kind == "debug_say" and self.settings.mock and hasattr(self.stt, "say"):

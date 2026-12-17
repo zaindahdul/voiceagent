@@ -44,6 +44,35 @@ The page shows which engines are ready and what is missing. No keys at all?
 `MOCK=1 python -m receptionist` runs the cascade engine with simulated providers
 (you hear beeps), which is enough to see the turn-taking work.
 
+### Or host it as a link (Vercel)
+
+So someone can try it with one click and no setup. The repo deploys as it is:
+Vercel installs `requirements.txt`, finds the app through `main.py`, and serves the
+page and the call WebSocket from a single function.
+
+1. Import the GitHub repo at <https://vercel.com/new> (it is detected as FastAPI).
+2. Before the first deploy, add these environment variables:
+   - `OPENAI_API_KEY`, `ELEVENLABS_API_KEY` and `ANTHROPIC_API_KEY`. Claude needs a
+     real key here; the `ant auth login` sign-in only exists on your own machine.
+   - `ACCESS_CODE`: any long, hard-to-guess string. The server holds your keys, so
+     without it anyone who finds the address can place calls on them.
+3. Deploy, then share `https://<project>.vercel.app/?code=<ACCESS_CODE>`. Use the
+   project's production domain; the longer per-deployment addresses sit behind a
+   Vercel login.
+
+The link opens the test page directly and remembers that browser for 30 days. The
+bare address asks for the code instead.
+
+What differs from running it locally:
+
+- **Calls end after 4.5 minutes**, with a warning at 30 seconds and a note saying
+  why. Vercel closes a connection at 5 minutes on the Hobby plan and would otherwise
+  cut the caller off mid-sentence. On Pro, raise `MAX_CALL_SECONDS` together with the
+  function's `maxDuration` (up to 800 s).
+- **The schedule is kept in memory**, so it returns to its starting state once the
+  server has been idle for a while, as it does on a local restart.
+- **Call logs are not kept.** They go to the function's temporary directory.
+
 **Things to try:** interrupt her mid-sentence; change your mind halfway through
 booking; give a wrong date of birth; say "hold on, let me check my calendar" and go
 quiet; go quiet without warning; ask for medical advice; press **Make next booking
@@ -162,7 +191,7 @@ This is the part GPT-Live gives you for free and a cascade has to earn.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                               # 67 tests, no keys or network needed
+pytest                               # 72 tests, no keys or network needed
 python evals/browser_check.py        # the test page in headless Chromium (pip install playwright && playwright install chromium)
 python evals/scenarios.py            # nine difficult callers against the real model (needs Claude credentials)
 ```
@@ -183,6 +212,7 @@ receptionist/
   server.py  calls.py  config.py  prompts.py  tools.py  history.py  text.py
   engines/   live.py  cascade.py  brain.py  stt.py  tts.py  mock.py
   ehr/       store.py
-web/         index.html  app.js  audio.js  style.css  worklets/
+web/         index.html  gate.html  app.js  audio.js  style.css  worklets/
+main.py      entry point Vercel imports (turns on the hosted defaults)
 tests/       evals/
 ```
