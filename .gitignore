@@ -7,3 +7,5 @@ logs/
 evals/out/
 evals/audio_cache/
 .DS_Store
+
+.vercel
