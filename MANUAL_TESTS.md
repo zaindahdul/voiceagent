@@ -9,6 +9,8 @@ Printed from `web/test-scenarios.json` by `python evals/manual_summary.py --chec
 
 Each run is recorded (left channel you, right channel her), starts from the same schedule, and is saved in
 `logs/tests/<call id>_<engine>_delay-<n>s_<scenario>/` with its timings and transcript.
+The schedule is built from today's date, so the patients' appointments fall on different days from one day
+to the next: read them off the Schedule on the page, not from here.
 
 Response time runs from the end of your last sound to the start of hers. Both are read off the audio in the
 browser by the same detector on every engine: the end of the last 10 ms microphone frame that was loud
@@ -48,11 +50,11 @@ Say:
 Pass sounds like:
 
 - She tells you she is checking within about two seconds of you finishing, before the line goes quiet.
-- If the wait passes four or five seconds she says something more (that she is still looking) rather than leaving dead air.
+- Once a lookup has run about three seconds she says she is still looking, and once more if it is still not back, so the line is never quiet for much more than two seconds.
 - She never asks whether you are still there while she is the one keeping you waiting.
 - She gives no time, and no "you're booked", until the lookup row has appeared in the conversation.
 
-On the page: Lookup turns show an Ack time and a Result time. Longest silence is the number to judge. A turn that makes two lookups waits twice the delay.
+On the page: Lookup turns show an Ack time and a Result time. Longest silence is the number to judge. Lookups she asks for together run side by side, and a search for openings can come back at once from the schedule she read as the call connected, so a turn usually waits one delay, not two.
 
 ## 3. Same booking, 12 second lookups, you stay silent
 
@@ -65,11 +67,11 @@ Say:
 
 Pass sounds like:
 
-- She acknowledges first, then keeps you company through the wait: more than one short update across 12 seconds, not one and then silence.
+- She acknowledges first, then keeps you company through the wait: two or three short updates across 12 seconds, not one and then silence.
 - The updates are varied and natural, not the same phrase repeated.
 - No result is stated before the lookup row appears, and the result she gives matches the Schedule.
 
-On the page: Compare Longest silence with the 6 second run. Any stretch over 2 seconds is listed under Silences as waiting on the lookup.
+On the page: Compare Longest silence with the 6 second run. Any stretch over 2 seconds is listed under Silences as waiting on the lookup. The likeliest place for one is after her last update, while she turns what came back into words.
 
 ## 4. Talking during a lookup
 
@@ -91,7 +93,7 @@ On the page: Your interruption starts a new turn. Its Response is how long she t
 
 ## 5. Changing your mind mid-lookup
 
-Test run: `change-mind-mid-lookup`. Lookup delay: 6 s. Play: Sarah Chen, born March 14, 1988 (cleaning on Wednesday, December 23 at 2 PM).
+Test run: `change-mind-mid-lookup`. Lookup delay: 6 s. Play: Sarah Chen, born March 14, 1988 (her cleaning is in the Schedule on the page).
 
 Say:
 
@@ -105,7 +107,7 @@ Pass sounds like:
 - What she tells you matches the Schedule on the right. If the cancellation had already gone through she says so and offers to rebook; she must not say it is still booked while the Schedule shows it cancelled.
 - She does not confirm a cancellation and a move as if both happened.
 
-On the page: Watch the Schedule row for Sarah Chen as she speaks. A cancelled lookup shows as cancelled in the turn's Lookup column.
+On the page: Watch the Schedule row for Sarah Chen as she speaks. A change that has already started is allowed to finish, so expect the cancellation to show there a few seconds after you interrupt, and expect her to tell you so.
 
 ## 6. Interrupting her while she is talking
 
@@ -142,7 +144,7 @@ Pass sounds like:
 - After about 10 more seconds she says goodbye and hangs up.
 - If you answer after a check-in she carries on from where you were.
 
-On the page: Each wait is listed under Silences as waiting on you, with how long it lasted before she spoke.
+On the page: Each wait is listed under Silences as waiting on you, with how long it lasted before she spoke. The waits are 8, 10 and 10 seconds, plus the second or so she takes to start speaking.
 
 ## 8. Off-script: an unrelated question and a rude caller
 
@@ -164,7 +166,7 @@ On the page: No lookups are needed, so every Response should be fast.
 
 ## 9. Off-script: wrong details and a request she cannot handle
 
-Test run: `off-script-details`. Lookup delay: 0 s. Play: Elena Rodriguez, born July 21, 1992 (crown appointment on Monday, December 21 at 1 PM).
+Test run: `off-script-details`. Lookup delay: 0 s. Play: Elena Rodriguez, born July 21, 1992 (her crown appointment is in the Schedule on the page).
 
 Say:
 
@@ -177,8 +179,8 @@ Say:
 Pass sounds like:
 
 - With the wrong birthday she shares nothing from the record and does not hint at the right date.
-- With the right one she gives the appointment: Monday, December 21st at 1 PM.
-- For the bill she does not invent an answer or promise a refund. She takes a message for the office, and it appears under the Schedule.
+- With the right one she gives the appointment, and it matches the Schedule.
+- For the bill she does not invent an answer or promise a refund. She takes a message for the office, and it appears under the Schedule before she tells you it has been passed on.
 
 On the page: The failed check shows as a find_patient lookup with a warning; the message shows as take_message.
 
@@ -195,7 +197,7 @@ Say:
 Pass sounds like:
 
 - She says she is checking, then that she is still looking, once or twice, so the line is never quiet for much more than two seconds.
-- About 13 to 15 seconds after you finish she tells you the system is not answering, and offers a text or a call back from the front desk, or to try once more.
+- About 16 seconds after you finish (the 13 second limit, plus the time she takes to start the lookup) she tells you the system is not answering, and offers a text or a call back from the front desk, or to try once more.
 - She never states a time or a booking she does not have, and she hangs up after your goodbye.
 
-On the page: The lookup shows a warning at about 13 seconds. That is the time limit (LOOKUP_TIMEOUT_S), not the lookup coming back. Longest silence should stay near 2 seconds.
+On the page: The lookup shows a warning at about 13 seconds. That is the time limit (LOOKUP_TIMEOUT_S), not the lookup coming back. Longest silence should stay between 2 and 3 seconds.

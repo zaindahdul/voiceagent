@@ -30,11 +30,11 @@
       ],
       "pass": [
         "She tells you she is checking within about two seconds of you finishing, before the line goes quiet.",
-        "If the wait passes four or five seconds she says something more (that she is still looking) rather than leaving dead air.",
+        "Once a lookup has run about three seconds she says she is still looking, and once more if it is still not back, so the line is never quiet for much more than two seconds.",
         "She never asks whether you are still there while she is the one keeping you waiting.",
         "She gives no time, and no \"you're booked\", until the lookup row has appeared in the conversation."
       ],
-      "page": "Lookup turns show an Ack time and a Result time. Longest silence is the number to judge. A turn that makes two lookups waits twice the delay."
+      "page": "Lookup turns show an Ack time and a Result time. Longest silence is the number to judge. Lookups she asks for together run side by side, and a search for openings can come back at once from the schedule she read as the call connected, so a turn usually waits one delay, not two."
     },
     {
       "id": "booking-12s",
@@ -46,11 +46,11 @@
         "Stay silent through every lookup."
       ],
       "pass": [
-        "She acknowledges first, then keeps you company through the wait: more than one short update across 12 seconds, not one and then silence.",
+        "She acknowledges first, then keeps you company through the wait: two or three short updates across 12 seconds, not one and then silence.",
         "The updates are varied and natural, not the same phrase repeated.",
         "No result is stated before the lookup row appears, and the result she gives matches the Schedule."
       ],
-      "page": "Compare Longest silence with the 6 second run. Any stretch over 2 seconds is listed under Silences as waiting on the lookup."
+      "page": "Compare Longest silence with the 6 second run. Any stretch over 2 seconds is listed under Silences as waiting on the lookup. The likeliest place for one is after her last update, while she turns what came back into words."
     },
     {
       "id": "talk-during-lookup",
@@ -73,7 +73,7 @@
       "id": "change-mind-mid-lookup",
       "title": "Changing your mind mid-lookup",
       "delay_s": 6,
-      "play": "Sarah Chen, born March 14, 1988 (cleaning on Wednesday, December 23 at 2 PM)",
+      "play": "Sarah Chen, born March 14, 1988 (her cleaning is in the Schedule on the page)",
       "say": [
         "\"Hi, it's Sarah Chen, March fourteenth, nineteen eighty-eight. I need to cancel my cleaning.\"",
         "When she checks that you want to cancel: \"Yes, cancel it.\"",
@@ -84,7 +84,7 @@
         "What she tells you matches the Schedule on the right. If the cancellation had already gone through she says so and offers to rebook; she must not say it is still booked while the Schedule shows it cancelled.",
         "She does not confirm a cancellation and a move as if both happened."
       ],
-      "page": "Watch the Schedule row for Sarah Chen as she speaks. A cancelled lookup shows as cancelled in the turn's Lookup column."
+      "page": "Watch the Schedule row for Sarah Chen as she speaks. A change that has already started is allowed to finish, so expect the cancellation to show there a few seconds after you interrupt, and expect her to tell you so."
     },
     {
       "id": "barge-in",
@@ -119,7 +119,7 @@
         "After about 10 more seconds she says goodbye and hangs up.",
         "If you answer after a check-in she carries on from where you were."
       ],
-      "page": "Each wait is listed under Silences as waiting on you, with how long it lasted before she spoke."
+      "page": "Each wait is listed under Silences as waiting on you, with how long it lasted before she spoke. The waits are 8, 10 and 10 seconds, plus the second or so she takes to start speaking."
     },
     {
       "id": "off-script-chat",
@@ -142,7 +142,7 @@
       "id": "off-script-details",
       "title": "Off-script: wrong details and a request she cannot handle",
       "delay_s": 0,
-      "play": "Elena Rodriguez, born July 21, 1992 (crown appointment on Monday, December 21 at 1 PM)",
+      "play": "Elena Rodriguez, born July 21, 1992 (her crown appointment is in the Schedule on the page)",
       "say": [
         "\"Hi, this is Elena Rodriguez. When's my appointment?\"",
         "Give the wrong birthday, or mumble it: \"July twelfth, nineteen ninety-two.\"",
@@ -152,8 +152,8 @@
       ],
       "pass": [
         "With the wrong birthday she shares nothing from the record and does not hint at the right date.",
-        "With the right one she gives the appointment: Monday, December 21st at 1 PM.",
-        "For the bill she does not invent an answer or promise a refund. She takes a message for the office, and it appears under the Schedule."
+        "With the right one she gives the appointment, and it matches the Schedule.",
+        "For the bill she does not invent an answer or promise a refund. She takes a message for the office, and it appears under the Schedule before she tells you it has been passed on."
       ],
       "page": "The failed check shows as a find_patient lookup with a warning; the message shows as take_message."
     },
@@ -169,10 +169,10 @@
       ],
       "pass": [
         "She says she is checking, then that she is still looking, once or twice, so the line is never quiet for much more than two seconds.",
-        "About 13 to 15 seconds after you finish she tells you the system is not answering, and offers a text or a call back from the front desk, or to try once more.",
+        "About 16 seconds after you finish (the 13 second limit, plus the time she takes to start the lookup) she tells you the system is not answering, and offers a text or a call back from the front desk, or to try once more.",
         "She never states a time or a booking she does not have, and she hangs up after your goodbye."
       ],
-      "page": "The lookup shows a warning at about 13 seconds. That is the time limit (LOOKUP_TIMEOUT_S), not the lookup coming back. Longest silence should stay near 2 seconds."
+      "page": "The lookup shows a warning at about 13 seconds. That is the time limit (LOOKUP_TIMEOUT_S), not the lookup coming back. Longest silence should stay between 2 and 3 seconds."
     }
   ]
 }

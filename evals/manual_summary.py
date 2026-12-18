@@ -142,6 +142,8 @@ def checklist() -> str:
         "",
         "Each run is recorded (left channel you, right channel her), starts from the same schedule, and is saved in",
         "`logs/tests/<call id>_<engine>_delay-<n>s_<scenario>/` with its timings and transcript.",
+        "The schedule is built from today's date, so the patients' appointments fall on different days from one day",
+        "to the next: read them off the Schedule on the page, not from here.",
         "",
         "Response time runs from the end of your last sound to the start of hers. Both are read off the audio in the",
         "browser by the same detector on every engine: the end of the last 10 ms microphone frame that was loud",
