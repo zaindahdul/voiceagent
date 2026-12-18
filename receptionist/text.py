@@ -180,6 +180,13 @@ class SpokenTracker:
     def total_chars(self) -> int:
         return self._sent_chars
 
+    def key_at(self, char_index: int) -> object:
+        """Which piece of the model's output the character at this offset in the voice stream came from."""
+        for seg in self.segments:
+            if seg.start <= char_index < seg.start + seg.length:
+                return seg.key
+        return None
+
     def chars_heard(self, played_ms: float) -> int:
         if played_ms <= 0 or self._sent_chars == 0:
             return 0

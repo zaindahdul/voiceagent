@@ -27,10 +27,13 @@ from typing import Any
 
 from ..calls import AppState, CallSession, ClientChannel, NudgePolicy
 from ..history import History
+from ..lookups import CheckIns
 from ..normalize import normalize
 from ..prompts import (
+    LIVE_GIVE_UP_INSTRUCTION,
     backend_instructions,
     backend_system_blocks,
+    live_check_in_instruction,
     live_greeting_item,
     live_instructions,
     live_silence_instruction,
@@ -41,6 +44,8 @@ from .brain import BrainError, run_tool_loop
 
 _NEW_BUBBLE_GAP_MS = 1800  # silence after which a speaker's captions start a new bubble
 _COMMENTARY_LIMIT = 1600  # characters; appended context is capped at 500 tokens
+# GPT-Live starts speaking about this long after it is handed something to say (measured).
+_SPEAK_LAG_S = 1.2
 _DONE_EVENTS = {"response.completed", "response.incomplete", "response.failed", "response.cancelled"}
 
 
@@ -56,6 +61,7 @@ class _BackendTurn:
     calls: list[dict] = field(default_factory=list)  # completed function_call items awaiting results
     rounds: int = 0
     text: str = ""
+    timed_out: bool = False  # a tool gave up waiting: the backend is about to say so itself
 
 
 class LiveCall(CallSession):
@@ -89,6 +95,8 @@ class LiveCall(CallSession):
         self._agent_quiet = asyncio.Event()
         self._agent_quiet.set()
         self._agent_spoke = asyncio.Event()
+        self._quiet_since = _now()  # when the agent last stopped speaking
+        self.check_ins = CheckIns()
         # Captions
         self._bubbles: dict[str, dict] = {}
         self._bubble_seq = 0
@@ -178,6 +186,7 @@ class LiveCall(CallSession):
             },
         )
         await self.emit("ehr", **self.app.ehr.snapshot())
+        self.start_prefetch()
         if self.backend == "claude":
             self._spawn(self.brain.prewarm(system=self._backend_system(), tools=self.app.registry.anthropic_tools()))
         try:
@@ -347,6 +356,7 @@ class LiveCall(CallSession):
         self.nudges.disarm()
         self.log.write("delegation", id=delegation_id, target=target, offset_ms=event.get("offset_ms"))
         await self.emit("delegation", id=delegation_id, target=target, phase="start")
+        self._spawn(self._attend(delegation_id))
         if target == "client":
             self._spawn(self._claude_delegate(delegation_id))
 
@@ -386,11 +396,56 @@ class LiveCall(CallSession):
                     await self.note(f"Backend response ended early ({kind}).", "error")
                 self._work_done(delegation_id, turn.text)
 
+    async def _attend(self, delegation_id: str) -> None:
+        """Keep the caller company while a delegated task runs long.
+
+        GPT-Live acknowledges a delegation by itself, then says nothing until the result
+        is back. Past `lookup_checkin_after_s`, and whenever the line has been quiet for
+        `lookup_max_silence_s`, it is given a short check-in to say: twice at most. If the
+        task is still running at `lookup_timeout_s`, it is told to stop waiting and offer
+        the caller a text, a call back or another try.
+        """
+        s = self.settings
+        turn = self._turns.get(delegation_id)
+        if turn is None:
+            return
+        first, (second, more) = self.check_ins.start()
+        lines = [first, f"{second} {more}"][: max(0, s.lookup_max_checkins)]
+        spoken = 0
+        while self._turns.get(delegation_id) is turn and not self._closing:
+            await asyncio.sleep(0.1)
+            age = _now() - turn.started
+            if s.lookup_timeout_s > 0 and age >= s.lookup_timeout_s:
+                if not turn.timed_out:  # when a tool gave up, the backend reports it; do not say it twice
+                    await self.note(f"A delegated task has run {age:.0f}s: telling the voice to stop waiting.", "error")
+                    await self._send({"type": "session.instructions.append", "delegation_id": None, "content": LIVE_GIVE_UP_INSTRUCTION})
+                return
+            if spoken >= len(lines) or self.agent_speaking or self.user_speaking:
+                continue
+            # Same rule as the cascade: the first once the lookup has run a few seconds (but
+            # not on top of what was just said), either one before the silence gets long.
+            quiet = _now() - max(self._quiet_since, turn.started)
+            gap = max(0.3, s.lookup_max_silence_s - _SPEAK_LAG_S)
+            if quiet < gap and not (spoken == 0 and age >= s.lookup_checkin_after_s and quiet >= min(1.0, gap)):
+                continue
+            self.log.write("check_in", delegation=delegation_id, waited_ms=round(age * 1000), text=lines[spoken])
+            self._agent_spoke.clear()
+            await self._send({"type": "session.instructions.append", "delegation_id": None, "content": live_check_in_instruction(lines[spoken])})
+            spoken += 1
+            try:  # let it be said before judging the silence again
+                await asyncio.wait_for(self._agent_spoke.wait(), timeout=2.5)
+            except asyncio.TimeoutError:
+                self._quiet_since = _now()
+
     async def _answer_function_calls(self, calls: list[dict]) -> None:
         """Run the tools the backend asked for, return every result, then let it continue."""
-        for item in calls:
-            args = self.app.registry.parse_arguments(item.get("arguments"))
-            outcome = await self.run_tool(str(item.get("name") or ""), args)
+        # Lookups asked for together run side by side; anything that changes state runs alone, in order.
+        batch = [(str(item.get("name") or ""), self.app.registry.parse_arguments(item.get("arguments"))) for item in calls]
+        outcomes = await self.app.registry.call_batch(batch, self.ctx, runner=self.run_tool)
+        for item, outcome in zip(calls, outcomes):
+            if outcome.source == "timeout":
+                for turn in self._turns.values():
+                    turn.timed_out = True
             await self._send(
                 {
                     "type": "response.item.create",
@@ -467,6 +522,7 @@ class LiveCall(CallSession):
                     self._agent_spoke.set()
                 else:
                     self._agent_quiet.set()
+                    self._quiet_since = _now()
             self._rearm()
 
     def _rearm(self) -> None:

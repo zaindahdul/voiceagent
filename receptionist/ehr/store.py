@@ -17,7 +17,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from typing import Callable, Iterator
+from typing import Callable, Iterable, Iterator
 from zoneinfo import ZoneInfo
 
 BLOCK_MINUTES = 30
@@ -286,6 +286,9 @@ class EHR:
         self.messages: list[dict] = []
         self.fail_next_booking = False  # test hook: the next booking loses a race
         self._extra_busy: set[tuple[str, datetime]] = set()
+        # Counts every change to patients or the schedule, so anything read earlier
+        # (a call's remembered lookups) can tell that it may be out of date.
+        self.version = 0
         self._next_patient = 1001
         self._next_appointment = 5001
         self.reset()
@@ -307,6 +310,7 @@ class EHR:
         one as a verified patient, and it must not come to mean somebody else."""
         floor = (self._next_patient, self._next_appointment)
         self._load_starting_records()
+        self.version += 1
         self._next_patient = max(self._next_patient, floor[0])
         self._next_appointment = max(self._next_appointment, floor[1])
 
@@ -509,11 +513,13 @@ class EHR:
         last_name: str | None = None,
         date_of_birth: str | None = None,
         phone: str | None = None,
+        among: Iterable[Patient] | None = None,
     ) -> dict:
         """Match a caller to a patient record.
 
         A record is only returned ("verified") when two independent identifiers
         agree: name + date of birth, phone + date of birth, or phone + name.
+        `among` limits the search to records already in hand (see lookups.py).
         """
         dob = None
         if date_of_birth:
@@ -529,7 +535,7 @@ class EHR:
 
         verified: list[Patient] = []
         partial_name = partial_dob = partial_phone = False
-        for p in self.patients.values():
+        for p in self.patients.values() if among is None else among:
             name_ok = bool(last_name) and names_match(last_name, p.last_name)
             if name_ok and first_name and not names_match(first_name, p.first_name):
                 # Right family, different person (e.g. a parent's name with a child's record).
@@ -601,6 +607,7 @@ class EHR:
         )
         self._next_patient += 1
         self.patients[patient.id] = patient
+        self.version += 1
         return {"status": "registered", "patient": self.patient_view(patient), "note": PRACTICE["new_patient_note"]}
 
     # -- availability --------------------------------------------------------
@@ -743,6 +750,7 @@ class EHR:
         )
         self._next_appointment += 1
         self.appointments[appt.id] = appt
+        self.version += 1
         return appt
 
     def _require_patient(self, patient_id: str) -> Patient:
@@ -784,6 +792,7 @@ class EHR:
         provider, start = self.parse_slot_id(slot_id)
         if self.fail_next_booking:
             self.fail_next_booking = False
+            self.version += 1  # someone else just took the time
             block = start
             while block < start + timedelta(minutes=visit.minutes):
                 self._extra_busy.add((provider, block))
@@ -821,6 +830,7 @@ class EHR:
             raise EHRError("same_slot", "That is the time the appointment is already booked for.")
         if self.fail_next_booking:
             self.fail_next_booking = False
+            self.version += 1  # someone else just took the time
             block = start
             while block < start + timedelta(minutes=visit.minutes):
                 self._extra_busy.add((provider, block))
@@ -828,6 +838,7 @@ class EHR:
         self._check_slot(visit, provider, start, ignore=appt.id)
         previous = self.appointment_view(appt)
         appt.provider, appt.start = provider, start
+        self.version += 1
         return {
             "status": "rescheduled",
             "patient": self.patients[appt.patient_id].full_name,
@@ -840,6 +851,7 @@ class EHR:
         late = (appt.start - self.now()) < timedelta(hours=24)
         appt.status = "cancelled"
         appt.reason = (reason or appt.reason or "").strip()
+        self.version += 1
         result = {
             "status": "cancelled",
             "patient": self.patients[appt.patient_id].full_name,

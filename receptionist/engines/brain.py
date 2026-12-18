@@ -36,6 +36,17 @@ class TextDelta:
 
 
 @dataclass
+class ToolStart:
+    """The model has begun writing a call to this tool; its arguments are still streaming.
+
+    Whatever it was going to say before the call is complete at this point, which is a
+    few hundred milliseconds before the call itself is.
+    """
+
+    name: str
+
+
+@dataclass
 class TurnDone:
     blocks: list[dict]  # assistant content as plain dicts: text and tool_use
     stop_reason: str
@@ -57,7 +68,7 @@ class BrainError(Exception):
 
 
 class Brain(Protocol):
-    def stream(self, *, system: list[dict], messages: list[dict], tools: list[dict]) -> AsyncIterator[TextDelta | TurnDone]: ...
+    def stream(self, *, system: list[dict], messages: list[dict], tools: list[dict]) -> AsyncIterator[TextDelta | ToolStart | TurnDone]: ...
 
     async def prewarm(self, *, system: list[dict], tools: list[dict]) -> None: ...
 
@@ -92,8 +103,8 @@ class ClaudeBrain:
             request["tools"] = tools
         return request
 
-    async def stream(self, *, system: list[dict], messages: list[dict], tools: list[dict]) -> AsyncIterator[TextDelta | TurnDone]:
-        """Yield text as it is written, then one `TurnDone` with the complete turn."""
+    async def stream(self, *, system: list[dict], messages: list[dict], tools: list[dict]) -> AsyncIterator[TextDelta | ToolStart | TurnDone]:
+        """Yield text as it is written and tool calls as they begin, then one `TurnDone` with the complete turn."""
         attempt = 0
         while True:
             attempt += 1
@@ -106,6 +117,8 @@ class ClaudeBrain:
                             if first_text is None:
                                 first_text = time.perf_counter()
                             yield TextDelta(event.text)
+                        elif event.type == "content_block_start" and getattr(event.content_block, "type", "") == "tool_use":
+                            yield ToolStart(str(getattr(event.content_block, "name", "") or ""))
                     final = await stream.get_final_message()
                 break
             except ValueError as err:
@@ -195,10 +208,8 @@ async def run_tool_loop(
         if not tool_uses:
             break
         results = []
-        for use in tool_uses:
-            outcome = await registry.call(use["name"], use.get("input"), ctx)
-            if on_tool is not None:
-                await on_tool(outcome)
+        outcomes = await registry.call_batch([(use["name"], use.get("input")) for use in tool_uses], ctx, on_tool)
+        for use, outcome in zip(tool_uses, outcomes):
             result = {"type": "tool_result", "tool_use_id": use["id"], "content": outcome.to_json()}
             if not outcome.ok:
                 result["is_error"] = True

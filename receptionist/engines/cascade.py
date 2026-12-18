@@ -24,25 +24,31 @@ be read top to bottom without worrying about interleaving.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import itertools
+import json
 import struct
 import time
 from typing import Any
 
 from ..calls import AppState, CallSession, ClientChannel, NudgePolicy
 from ..ehr import PROVIDERS
-from ..history import CONNECTED_PLACEHOLDER, SILENCE_PLACEHOLDER, History, truncate_to_heard
+from ..history import CONNECTED_PLACEHOLDER, SILENCE_PLACEHOLDER, WAITING_PLACEHOLDER, History, truncate_to_heard
+from ..lookups import TIMEOUT_LINE, TIMEOUT_LINE_CHANGE, CheckIns, acknowledgement, direct_reply, lookup_signal, still_means_it
 from ..prompts import (
     FALLBACK_CANNOT_HELP,
     FALLBACK_TROUBLE,
     GREETING_TEXT,
     cascade_system,
     interruption_note,
+    lookup_back_note,
+    lookup_pending_note,
     silence_note,
 )
 from ..normalize import normalize
-from ..text import SentenceChunker, SpokenTracker, asks_for_time, is_backchannel, looks_like_echo, norm_key, repeats_tail
-from .brain import BrainError, TextDelta
+from ..text import SentenceChunker, SpokenTracker, asks_for_time, is_backchannel, looks_like_echo, norm_key, repeats_tail, words
+from ..tools import ToolOutcome
+from .brain import BrainError, TextDelta, ToolStart
 from .stt import SAMPLE_RATE as INPUT_SAMPLE_RATE
 from .stt import STTError, STTEvent
 from .tts import TTSError
@@ -53,6 +59,15 @@ REPEAT_WINDOW_S = 2.0
 # A turn put back in the queue (something cut in before the reply began) is answered anyway
 # once this long has passed with no new words and the caller not speaking.
 PENDING_GRACE_S = 1.2
+# Words that fill a wait carry this key instead of a round number: the caller hears
+# them, but they are not the model's own words and never enter its history.
+FILLER = "filler"
+# A tool that answers inside this needs no acknowledgement written for it.
+ACK_GRACE_S = 0.25
+# Text handed to the voice is audible about this much later.
+VOICE_LAG_S = 0.5
+# Once a result is in, the model's first sentence about it is this far from being heard.
+PHRASING_S = 1.2
 _run_ids = itertools.count(1)
 
 
@@ -60,15 +75,44 @@ def _now() -> float:
     return time.perf_counter()
 
 
+@dataclasses.dataclass(eq=False)
+class Wait:
+    """One batch of tool calls in flight, and what the caller has been told about it so far."""
+
+    task: asyncio.Future  # resolves to the batch's outcomes, in order
+    uses: list[dict]
+    started: float
+    lines: tuple  # (first check-in, (second check-in, its continuation))
+    fillers: int = 0  # check-in lines spoken
+    not_before: float = 0.0  # no further check-in before this moment
+    quiet: bool = False  # we asked the caller something as it started: the silence is theirs
+
+    def keys(self) -> set[str]:
+        return {_use_key(use) for use in self.uses}
+
+
+def _audible_seconds(pcm: bytes, rate: int, floor: int = 500) -> float:
+    """How far into this PCM16 audio its last audible sample is (0 if it is all silence)."""
+    for at in range(len(pcm) - 2, -1, -96):  # look back 2 ms at a time
+        if abs(int.from_bytes(pcm[at : at + 2], "little", signed=True)) > floor:
+            return (at // 2 + 1) / rate
+    return 0.0
+
+
+def _use_key(use: dict) -> str:
+    return str(use.get("name")) + json.dumps(use.get("input"), sort_keys=True, default=str)
+
+
 class Run:
-    """One spoken response: a reply to the caller, a nudge, or the greeting."""
+    """One spoken response: a reply to the caller, a nudge, the greeting, or the result of a lookup that outlived its reply."""
 
     def __init__(self, kind: str, *, user_text: str = "", note: str | None = None, fixed_text: str | None = None) -> None:
         self.id = next(_run_ids)
-        self.kind = kind  # "reply" | "nudge" | "greeting"
+        self.kind = kind  # "reply" | "nudge" | "greeting" | "result"
         self.user_text = user_text
         self.key = norm_key(user_text)
         self.note = note  # phone-system note that goes to the model with this turn
+        self.interruption: str | None = None  # the part of `note` about being cut off, if any
         self.fixed_text = fixed_text  # speak exactly this, no model call
         self.is_fallback = False
         self.task: asyncio.Task | None = None
@@ -94,7 +138,13 @@ class Run:
         self.generated = False
         self.finished = False
         self.cancelled = False
+        self.play_head = 0.0  # when the audio sent so far will have finished playing (our estimate)
+        self.busy_until = 0.0  # ...and when the last audible sound in it will have been heard
+        self.waiting_on: Wait | None = None  # the tool calls this response is waiting for right now
+        self.changing = False  # ...and whether they change anything (if so they are allowed to finish)
+        self.asked: set[str] = set()  # every tool call this response has made
         self.marks: dict[str, float] = {"created": _now()}
+        self.tool_rounds: list[tuple[int, list[str]]] = []  # (round, tool names) for each tool batch that ran
 
     @property
     def live(self) -> bool:
@@ -117,7 +167,7 @@ class CascadeCall(CallSession):
         super().__init__(app, channel, caller_phone)
         self.history = History()
         self.system = cascade_system(app.ehr, self.ctx)
-        self.tools = app.registry.anthropic_tools()
+        self.tools = app.registry.anthropic_tools(direct_offers=self.settings.lookup_direct_offers)
         self.stt = stt
         self.tts = tts
         self.brain = brain
@@ -130,6 +180,13 @@ class CascadeCall(CallSession):
         self.spec: Run | None = None  # drafted, not yet released
         self.active: Run | None = None  # confirmed: generating or playing
         self.pending_note: str | None = None
+        # Lookups an interrupted reply left running. The caller was told we were looking,
+        # so each stays here until its result has been said.
+        self.owed: list[Wait] = []
+        self.check_ins = CheckIns()
+        self._lookups: set[asyncio.Future] = set()  # read-only tool batches in flight, whoever wanted them
+        self._probed: set[str] = set()  # early lookups already started for the words now being spoken
+        self._early: list[tuple[str, list[dict]]] = []  # (the words so far, the lookups the model chose for them)
         self.user_speaking = False
         self._vad_seen = False  # has the browser ever reported voice activity?
         self._last_voice_at = 0.0
@@ -186,6 +243,7 @@ class CascadeCall(CallSession):
             },
         )
         await self.emit("ehr", **self.app.ehr.snapshot())
+        self.start_prefetch()
         try:
             self.tts.prewarm()
             self._spawn(self._start_stt())
@@ -234,9 +292,10 @@ class CascadeCall(CallSession):
         for run in (self.spec, self.active):
             if run is not None:
                 await self._cancel_run(run)
-        for task in list(self._background):
+        leftover = [*self._background, *self._lookups]
+        for task in leftover:
             task.cancel()
-        await asyncio.gather(*self._background, return_exceptions=True)
+        await asyncio.gather(*leftover, return_exceptions=True)
         for provider in (self.stt, self.tts):
             if provider is not None:
                 try:
@@ -292,6 +351,8 @@ class CascadeCall(CallSession):
             await self._on_hold_expired(item[1])
         elif kind == "pending_expired":
             await self._on_pending_expired()
+        elif kind == "lookup_back":
+            self._arm_nudge_if_idle()  # an owed lookup has landed: say it now if the floor is free
         elif kind == "drain_timeout":
             await self._on_drain_timeout(item[1])
         elif kind == "fatal":
@@ -368,6 +429,7 @@ class CascadeCall(CallSession):
             if self.spec is not None and self.spec.key != norm_key(self._turn_text()):
                 await self._discard_spec("caller kept talking")
             await self._caller_has_floor(text)
+            self._maybe_probe()
 
         elif event.kind == "eager_eot":
             if text:
@@ -387,11 +449,13 @@ class CascadeCall(CallSession):
 
         elif event.kind == "committed":
             self.partial = ""
+            self._probed.clear()
             dismissed_earlier, self._segment_dismissed = self._segment_dismissed, False
             if not text:
                 # Whatever cut in came to nothing. If it had stopped a reply before it began,
                 # the caller's earlier words are still waiting for an answer.
                 await self._answer_pending()
+                self._arm_nudge_if_idle()
                 return
             agent_text = self.active.spoken_text if self.active is not None else self.last_agent_text
             if dismissed_earlier and (is_backchannel(text) or self._is_echo(text, agent_text)):
@@ -564,7 +628,7 @@ class CascadeCall(CallSession):
             if self.spec.key == norm_key(text):
                 return
             await self._discard_spec("transcript changed")
-        self.spec = Run("reply", user_text=text, note=self.pending_note)
+        self.spec = self._reply_run(text)
         self.log.write("draft_started", response_id=self.spec.id, text=text)
         self._launch(self.spec)
 
@@ -589,7 +653,7 @@ class CascadeCall(CallSession):
             if spec is not None:
                 self.log.write("draft_discarded", response_id=spec.id, why="final transcript differed")
                 await self._cancel_run(spec)
-            run = Run("reply", user_text=text, note=self.pending_note)
+            run = self._reply_run(text)
             self._launch(run)
         if asks_for_time(text):
             self.nudges.caller_asked_for_time()
@@ -603,6 +667,19 @@ class CascadeCall(CallSession):
         elif run.generated:
             self._arm_drain_timer(run)
 
+    def _reply_run(self, text: str) -> Run:
+        """A reply to the caller's words, told about anything the phone system knows that the model does not."""
+        notes = [self.pending_note]
+        if self.owed:
+            notes.append(lookup_pending_note(sorted({use["name"] for wait in self.owed for use in wait.uses})))
+        run = Run("reply", user_text=text, note="\n\n".join(note for note in notes if note) or None)
+        run.interruption = self.pending_note
+        return run
+
+    def lookups_in_flight(self) -> int:
+        """Lookups the caller has been told about and not yet given the result of."""
+        return len(self.owed)
+
     def _start_run(self, run: Run) -> None:
         """Start a run that needs no confirmation (greeting, nudge, fallback line)."""
         self.active = run
@@ -613,7 +690,7 @@ class CascadeCall(CallSession):
 
     async def _on_nudge(self, level: int, seconds: float) -> None:
         busy = (self.active is not None and self.active.live) or self.spec is not None
-        if busy or self.user_speaking or self.pending or self.partial:
+        if busy or self.user_speaking or self.pending or self.partial or self.owed:
             self.nudges.retract()
             return
         await self.note(f"Caller silent for {seconds:.0f}s: nudge {level} of 3.")
@@ -622,7 +699,13 @@ class CascadeCall(CallSession):
 
     def _arm_nudge_if_idle(self) -> None:
         busy = (self.active is not None and self.active.live) or self.spec is not None
-        if not (busy or self.user_speaking or self.pending or self.partial or self.ended.is_set()):
+        if busy or self.user_speaking or self.pending or self.partial or self.ended.is_set():
+            return
+        if self.owed:
+            # The floor is free and the caller is still owed a lookup: stay with them
+            # until it is back, rather than starting the silence clock.
+            self._start_run(Run("result"))
+        else:
             self.nudges.arm()
 
     # ------------------------------------------------------------------
@@ -631,6 +714,7 @@ class CascadeCall(CallSession):
     async def _interrupt(self, run: Run) -> None:
         """The caller is talking: stop this response and record what they actually heard."""
         self._cancel_hold()
+        wait = run.waiting_on
         await self._cancel_run(run)
         played = run.played_ms
         if run.audio_sent:
@@ -650,8 +734,15 @@ class CascadeCall(CallSession):
         else:
             by_round: dict[int, str] = {}
             for round_index, text in heard:
-                by_round[round_index] = (by_round.get(round_index, "") + " " + text).strip()
+                if isinstance(round_index, int):  # check-ins were heard, but are not the model's words
+                    by_round[round_index] = (by_round.get(round_index, "") + " " + text).strip()
             self._commit_history(run, by_round)
+            if wait is not None and not wait.task.done() and not run.changing and wait not in self.owed:
+                # They were told we were looking, and the lookup is still running. It is
+                # not cancelled: its result is owed, and is said as soon as it is back.
+                self.owed.append(wait)
+                wait.task.add_done_callback(lambda _: self._post("lookup_back"))
+                self.log.write("lookup_kept", response_id=run.id, tools=[use["name"] for use in wait.uses])
             self.pending_note = interruption_note(heard_text)
             self.last_agent_text = heard_text
             self.log.say("agent", heard_text + " [interrupted]")
@@ -675,9 +766,10 @@ class CascadeCall(CallSession):
             run.task.cancel()
         if run.task is not None:
             await asyncio.gather(run.task, return_exceptions=True)
-        if run.tool_task is not None:
-            # A tool batch that had started is allowed to finish, so the record of
-            # what it did is complete.
+        if run.tool_task is not None and run.changing:
+            # A change that had started is allowed to finish, so the record of what it
+            # did is complete. Lookups are simply left running: nothing waits on them
+            # here, and whoever asks for the same thing next finds it under way or done.
             await asyncio.gather(run.tool_task, return_exceptions=True)
 
     # ------------------------------------------------------------------
@@ -689,11 +781,13 @@ class CascadeCall(CallSession):
             user_text, note = CONNECTED_PLACEHOLDER, None
         elif run.kind == "nudge":
             user_text, note = SILENCE_PLACEHOLDER, run.note
+        elif run.kind == "result":
+            user_text, note = "", None  # what it produced begins with its own "caller is waiting" turn
         else:
             user_text, note = run.user_text, run.note
         # A note must be followed by an assistant turn; without one, leave it out.
         self.history.commit(user_text=user_text, note=note if produced else None, produced=produced)
-        if run.note is not None and run.note == self.pending_note:
+        if run.interruption is not None and run.interruption == self.pending_note:
             self.pending_note = None
 
     async def _on_generated(self, run: Run) -> None:
@@ -770,6 +864,7 @@ class CascadeCall(CallSession):
             await self._set_state("listening")
             return
         fallback = Run("reply", user_text=run.user_text, note=run.note, fixed_text=FALLBACK_TROUBLE)
+        fallback.interruption = run.interruption
         fallback.is_fallback = True
         self._start_run(fallback)
 
@@ -813,23 +908,57 @@ class CascadeCall(CallSession):
         """Model -> sentences -> voice, looping through tool calls."""
         if run.kind == "nudge":
             base = self.history.preview(user_text=SILENCE_PLACEHOLDER, note=run.note)
+        elif run.kind == "result":
+            base = self.history.preview()
+            if not await self._report_owed(run, stream, 0):
+                return
         else:
             base = self.history.preview(user_text=run.user_text, note=run.note)
-        for round_index in range(MAX_TOOL_ROUNDS):
+        first_round = 0
+        early = self._early_lookups_for(run.user_text) if run.kind == "reply" else None
+        if early:
+            # The model already chose these lookups for the first part of this very turn,
+            # and their results are in. That was its first pass: go straight to the second.
+            run.produced.append({"role": "assistant", "content": early})
+            run.marks["tools0_start"] = _now()
+            await self._await_tools(run, stream, 0, early, "", False, False)
+            run.marks["tools0_done"] = _now()
+            run.tool_rounds.append((0, [use["name"] for use in early]))
+            self.log.write("early_lookup_used", response_id=run.id, tools=[use["name"] for use in early])
+            first_round = 1
+        for round_index in range(first_round, MAX_TOOL_ROUNDS):
             chunker = SentenceChunker()
             done = None
+            said: list[str] = []  # what this round has handed to the voice
+            held = ""  # an acknowledgement kept back until we know the lookup will not be instant
+            run.marks[f"llm{round_index}_start"] = _now()
             async for event in self.brain.stream(system=self.system, messages=base + run.produced, tools=self.tools):
                 if isinstance(event, TextDelta):
                     run.marks.setdefault("llm_first_text", _now())
+                    run.marks.setdefault(f"llm{round_index}_first_text", _now())
                     for sentence in chunker.feed(event.text):
+                        said.append(sentence)
                         await self._say(run, stream, round_index, sentence)
+                elif isinstance(event, ToolStart):
+                    # A tool call has begun, so the words before it are complete, a few
+                    # hundred milliseconds before the call itself is. Voice them now...
+                    tail = chunker.flush()
+                    if not tail:
+                        continue
+                    if held or self._may_be_instant(event.name):
+                        held = f"{held} {tail}".strip()  # ...unless the answer may already be here
+                    else:
+                        said.append(tail)
+                        await self._say(run, stream, round_index, tail, flush=True)
                 else:
                     done = event
             tail = chunker.flush()
             if tail:
+                said.append(tail)
                 await self._say(run, stream, round_index, tail, flush=True)
             if done is None:
                 break
+            run.marks[f"llm{round_index}_done"] = _now()
             self.log.write(
                 "llm",
                 response_id=run.id,
@@ -848,39 +977,299 @@ class CascadeCall(CallSession):
             # A tool call cut off by max_tokens has incomplete arguments and must not run.
             tool_uses = [] if done.stop_reason == "max_tokens" else done.tool_uses
             blocks = done.blocks if tool_uses else [b for b in done.blocks if b.get("type") == "text"]
+            instant = bool(tool_uses) and self._all_instant(tool_uses)
+            if held and instant:
+                # "Let me pull that up" for something already in hand would only delay the
+                # answer. It was never spoken, so it does not go into the history either.
+                blocks = [b for b in blocks if b.get("type") != "text"]
+                if said:
+                    blocks.insert(0, {"type": "text", "text": " ".join(said)})
+                self.log.write("ack_skipped", response_id=run.id, text=held)
+            elif held:
+                said.append(held)
+                await self._say(run, stream, round_index, held, flush=True)
             if blocks:
                 run.produced.append({"role": "assistant", "content": blocks})
             if not tool_uses:
+                if run.kind in ("reply", "result") and await self._report_owed(run, stream, round_index + 1):
+                    continue  # a lookup from before the caller spoke is back: one more round to say it
                 break
-            if any(self._changes_state(use["name"]) for use in tool_uses):
+            changing = any(self._changes_state(use["name"]) for use in tool_uses)
+            if changing:
                 await run.confirmed.wait()  # never act on a turn the caller has not finished
-            run.tool_task = asyncio.ensure_future(self._use_tools(run, tool_uses))
-            await asyncio.shield(run.tool_task)
+            # The model said nothing before calling the tool: say it for it, unless the answer is here at once.
+            ack = "" if said or instant else acknowledgement(tool_uses[0]["name"], tool_uses[0].get("input"))
+            asked = bool(said) and said[-1].rstrip().endswith("?")
+            run.marks[f"tools{round_index}_start"] = _now()
+            outcomes = await self._await_tools(run, stream, round_index, tool_uses, ack, changing, asked)
+            run.marks[f"tools{round_index}_done"] = _now()
+            run.tool_rounds.append((round_index, [use["name"] for use in tool_uses]))
             if run.end_call and all(use["name"] == "end_call" for use in tool_uses):
                 break
+            closing = self._closing_line(tool_uses, outcomes)
+            if closing:
+                # Said straight from the result (or the lack of one): no second model pass.
+                await self._say(run, stream, round_index + 1, closing, flush=True)
+                run.produced.append({"role": "assistant", "content": [{"type": "text", "text": closing}]})
+                break
+            await self._bridge(run, stream, asked)
+        self._log_lookup(run)
+
+    # ------------------------------------------------------------------
+    # Waiting on the practice system
+    # ------------------------------------------------------------------
+    def _may_be_instant(self, tool_name: str) -> bool:
+        return self.ctx.cache is not None and not self._changes_state(tool_name) and self.ctx.cache.may_be_instant(tool_name)
+
+    def _all_instant(self, tool_uses: list[dict]) -> bool:
+        """Will every one of these calls be answered from what this call has already read?"""
+        cache = self.ctx.cache
+        return cache is not None and all(
+            not self._changes_state(use["name"]) and cache.is_instant(use["name"], use.get("input")) for use in tool_uses
+        )
+
+    async def _await_tools(
+        self, run: Run, stream: Any, round_index: int, tool_uses: list[dict], ack: str, changing: bool, asked: bool
+    ) -> list[ToolOutcome]:
+        """Run one batch of tool calls, and keep the caller company if it is slow."""
+        wait = Wait(asyncio.ensure_future(self._use_tools(run, tool_uses)), tool_uses, _now(), self.check_ins.start(), quiet=asked)
+        run.tool_task, run.changing, run.waiting_on = wait.task, changing, wait
+        run.asked |= wait.keys()
+        if not changing:
+            self._lookups.add(wait.task)
+            wait.task.add_done_callback(self._lookups.discard)
+        if ack:
+            try:
+                await asyncio.wait_for(asyncio.shield(wait.task), ACK_GRACE_S)
+            except asyncio.TimeoutError:
+                await self._say(run, stream, round_index, ack, flush=True)
+                run.produced[-1]["content"].insert(0, {"type": "text", "text": ack})  # it is now something she said
+        outcomes = await self._keep_company(run, stream, wait)
+        run.waiting_on = None
+        return outcomes
+
+    async def _keep_company(self, run: Run, stream: Any, wait: Wait) -> list[ToolOutcome]:
+        """Wait for a batch of tool calls without letting the line sit silent."""
+        while True:
+            try:
+                return await asyncio.wait_for(asyncio.shield(wait.task), 0.1)
+            except asyncio.TimeoutError:
+                line = self._check_in(run, wait)
+                if line:
+                    self.log.write("check_in", response_id=run.id, waited_ms=round((_now() - wait.started) * 1000), text=line)
+                    await self._say(run, stream, FILLER, line, flush=True)
+
+    def _check_in(self, run: Run, wait: Wait) -> str | None:
+        """The check-in line that is due now, if one is.
+
+        The first comes once the lookup has run `lookup_checkin_after_s`, the second if it
+        is still not back. Either is brought forward so that the line is never quiet for
+        longer than `lookup_max_silence_s`. The second has a continuation that is only
+        added if the answer still has not arrived as its first half ends, so a result
+        never queues behind more than one sentence of filler.
+        """
+        s = self.settings
+        if wait.quiet or not (run.confirmed.is_set() and run.released) or run.held or self.user_speaking or self.partial:
+            return None  # nobody is listening to us yet, or the floor is the caller's
+        now = _now()
+        if now < wait.not_before:
+            return None
+        quiet_from = max(run.busy_until, run.marks.get("confirmed", wait.started))
+        gap = max(0.3, s.lookup_max_silence_s - VOICE_LAG_S)
+        first, (second, more) = wait.lines
+        if wait.fillers == 0 and s.lookup_max_checkins >= 1:
+            due = min(max(wait.started + s.lookup_checkin_after_s, quiet_from + min(1.0, gap)), quiet_from + gap)
+            line = first
+        elif wait.fillers == 1 and s.lookup_max_checkins >= 2:
+            due, line = quiet_from + gap, second
+        elif wait.fillers == 2 and s.lookup_max_checkins >= 2:
+            # The second check-in's closing half. It is held back until it is needed to
+            # carry the caller to the time limit, so that a result arriving in the
+            # meantime does not have to queue behind it.
+            limit = self.app.registry.timeout_s
+            needed = wait.started + limit - VOICE_LAG_S - len(more) * 0.045 - 0.9 if limit > 0 else 0.0
+            due, line = min(quiet_from + gap, max(quiet_from - VOICE_LAG_S, needed)), more
+        else:
+            return None
+        if now < due:
+            return None
+        wait.fillers += 1
+        # Its audio is not here yet. Until it is, go by an estimate of when it will end,
+        # so that another line is never stacked on top of it.
+        wait.not_before = now + 0.6
+        run.busy_until = max(run.busy_until, now + VOICE_LAG_S + len(line) * 0.05)
+        return line
+
+    async def _bridge(self, run: Run, stream: Any, asked: bool) -> None:
+        """A result is in, but phrasing it takes the model another second: cover that if the line is already quiet."""
+        if asked or not (run.confirmed.is_set() and run.released) or run.held or self.user_speaking or self.partial:
+            return  # the quiet is the caller's to fill (we asked them something), or nobody is hearing us
+        quiet = _now() - max(run.busy_until, run.marks.get("confirmed", 0.0))
+        if quiet >= max(0.3, self.settings.lookup_max_silence_s - PHRASING_S):
+            await self._say(run, stream, FILLER, self.check_ins.bridge(), flush=True)
+
+    def _closing_line(self, tool_uses: list[dict], outcomes: list[ToolOutcome]) -> str | None:
+        """What to say straight away, with no further model pass, after this batch of tool calls."""
+        gave_up = [outcome for outcome in outcomes if outcome.source == "timeout"]
+        if gave_up:
+            return TIMEOUT_LINE_CHANGE if any(self._changes_state(outcome.name) for outcome in gave_up) else TIMEOUT_LINE
+        if self.settings.lookup_direct_offers and len(tool_uses) == 1 and len(outcomes) == 1 and outcomes[0].ok:
+            given = tool_uses[0].get("input")
+            wanted = given.get("offer_directly") if isinstance(given, dict) else None
+            if wanted is True or str(wanted).lower() == "true":
+                return direct_reply(outcomes[0].name, outcomes[0].data)
+        return None
+
+    async def _report_owed(self, run: Run, stream: Any, round_index: int) -> bool:
+        """Deliver lookups that an interrupted reply left running. True if the model should now speak.
+
+        The caller was told we were looking, then said something, and has been answered.
+        The lookup ran on throughout. This waits out whatever is left of it, with the same
+        check-ins and the same time limit, then hands the result to the model as a note.
+        """
+        self.owed = [wait for wait in self.owed if not wait.keys() <= run.asked]  # asked again here: already answered
+        if not self.owed:
+            return False
+        await run.confirmed.wait()
+        results: list[dict] = []
+        gave_up = False
+        while self.owed:
+            wait = self.owed[0]
+            run.waiting_on = wait
+            outcomes = await self._keep_company(run, stream, wait)
+            run.waiting_on = None
+            if wait in self.owed:
+                self.owed.remove(wait)
+            for outcome in outcomes:
+                await self._emit(run, "tool", outcome)
+                gave_up = gave_up or outcome.source == "timeout"
+                results.append({"name": outcome.name, "args": outcome.args, "result": outcome.data})
+        run.marks["owed_back"] = _now()
+        self.log.write("lookup_delivered", response_id=run.id, tools=[r["name"] for r in results], gave_up=gave_up)
+        run.produced.append({"role": "user", "content": WAITING_PLACEHOLDER})
+        run.produced.append({"role": "system", "content": lookup_back_note(results)})
+        if gave_up:
+            await self._say(run, stream, round_index, TIMEOUT_LINE, flush=True)
+            run.produced.append({"role": "assistant", "content": [{"type": "text", "text": TIMEOUT_LINE}]})
+            return False
+        await self._bridge(run, stream, False)
+        return True
+
+    def _maybe_probe(self) -> None:
+        """Start a lookup while the caller is still speaking, once their words make it inevitable."""
+        if not (self.settings.speculative and self.settings.lookup_early) or self.ctx.cache is None:
+            return
+        text = self._turn_text()
+        signal = lookup_signal(text)
+        if signal is None or signal in self._probed:
+            return
+        self._probed.add(signal)
+        self._spawn(self._probe(text, signal))
+
+    def _early_lookups_for(self, text: str) -> list[dict] | None:
+        """Lookups already chosen and answered for the opening words of this turn, if they still stand.
+
+        They stand when the finished turn begins with exactly the words they were chosen
+        for, nothing the caller said afterwards touches what was looked up, and every
+        result is on hand now. Otherwise the turn is handled the ordinary way, and any
+        lookup still in flight is simply joined.
+        """
+        heard = words(text)
+        for so_far, lookups in reversed(self._early):
+            opening = words(so_far)
+            if heard[: len(opening)] == opening and still_means_it(" ".join(heard[len(opening) :])) and self._all_instant(lookups):
+                return [dict(use) for use in lookups]
+        return None
+
+    async def _probe(self, text: str, signal: str) -> None:
+        """Ask the model what it would look up for the words so far, and start only those lookups.
+
+        Nothing is said and nothing is changed. If the finished turn asks for the same
+        lookup, it is already under way or back; if the caller's intent turns out to be
+        something else, this one is never used.
+        """
+        started = _now()
+        done = None
+        try:
+            messages = self.history.preview(user_text=text, note=self.pending_note)
+            async for event in self.brain.stream(system=self.system, messages=messages, tools=self.tools):
+                if not isinstance(event, (TextDelta, ToolStart)):
+                    done = event
+        except BrainError:
+            return
+        if done is None or done.stop_reason in ("max_tokens", "refusal"):
+            return
+        lookups = [use for use in done.tool_uses if not self._changes_state(use["name"])]
+        if lookups and len(lookups) == len(done.tool_uses):
+            self._early = [*self._early[-3:], (text, lookups)]
+        self.log.write(
+            "early_lookup", heard=text, signal=signal, tools=[use["name"] for use in lookups], model_ms=round((_now() - started) * 1000)
+        )
+        # Words still being spoken must not open the identity gate: these calls answer to a
+        # copy of the call's context, and share only its memory of what was read.
+        shadow = dataclasses.replace(self.ctx, verified=set(self.ctx.verified))
+        for use in lookups:
+            self._spawn(self.app.registry.call(use["name"], use.get("input"), shadow))
 
     def _changes_state(self, tool_name: str) -> bool:
         spec = self.app.registry.get(tool_name)
         return spec is None or spec.side_effect
 
-    async def _use_tools(self, run: Run, tool_uses: list[dict]) -> None:
-        results = []
-        for use in tool_uses:
-            outcome = await self.app.registry.call(use["name"], use.get("input"), self.ctx)
-            if outcome.ok and self._changes_state(use["name"]):
+    def _log_lookup(self, run: Run) -> None:
+        """Where the time went in a turn that used tools, stage by stage (milliseconds)."""
+        if not run.tool_rounds:
+            return
+        marks = run.marks
+
+        def span(start: str, end: str) -> int | None:
+            if start in marks and end in marks:
+                return round((marks[end] - marks[start]) * 1000)
+            return None
+
+        stages = []
+        for round_index, names in run.tool_rounds:
+            after = round_index + 1
+            stages.append(
+                {
+                    "tools": names,
+                    # Model: request sent -> the tool call fully written.
+                    "decide_ms": span(f"llm{round_index}_start", f"llm{round_index}_done"),
+                    # The tools themselves.
+                    "tool_ms": span(f"tools{round_index}_start", f"tools{round_index}_done"),
+                    # Model again, with the result: request -> first words, -> first whole sentence, -> finished.
+                    "phrase_first_text_ms": span(f"llm{after}_start", f"llm{after}_first_text"),
+                    "phrase_first_sentence_ms": span(f"llm{after}_start", f"say{after}_first"),
+                    "phrase_done_ms": span(f"llm{after}_start", f"llm{after}_done"),
+                    # Voice: first sentence of the result sent -> first audio back.
+                    "voice_first_audio_ms": span(f"say{after}_first", f"audio{after}_first"),
+                    # The whole wait: tool call issued -> first audio of what it found.
+                    "call_to_result_audio_ms": span(f"tools{round_index}_start", f"audio{after}_first"),
+                }
+            )
+        self.log.write("lookup_metrics", response_id=run.id, drafted=not run.confirmed.is_set(), stages=stages)
+
+    async def _use_tools(self, run: Run, tool_uses: list[dict]) -> list[ToolOutcome]:
+        async def done(outcome: ToolOutcome) -> None:
+            if outcome.ok and self._changes_state(outcome.name):
                 run.side_effects = True
-            if use["name"] == "end_call" and outcome.ok:
+            if outcome.name == "end_call" and outcome.ok:
                 run.end_call = True
             self.log.write(
-                "tool", response_id=run.id, name=outcome.name, args=outcome.args, ok=outcome.ok,
-                result=outcome.data, ms=outcome.ms, drafted=not run.confirmed.is_set(),
+                "tool", response_id=run.id, name=outcome.name, args=outcome.args, ok=outcome.ok, result=outcome.data,
+                ms=outcome.ms, source=outcome.source, drafted=not run.confirmed.is_set(),
             )  # fmt: skip
             await self._emit(run, "tool", outcome)
+
+        # Lookups in the same batch run side by side; anything that changes state runs alone, in order.
+        outcomes = await self.app.registry.call_batch([(use["name"], use.get("input")) for use in tool_uses], self.ctx, done)
+        results = []
+        for use, outcome in zip(tool_uses, outcomes):
             result = {"type": "tool_result", "tool_use_id": use["id"], "content": outcome.to_json()}
             if not outcome.ok:
                 result["is_error"] = True
             results.append(result)
         run.produced.append({"role": "user", "content": results})
+        return outcomes
 
     async def _say(self, run: Run, stream: Any, round_index: int, sentence: str, flush: bool = False) -> None:
         voiced = normalize(sentence)  # written forms -> spoken words, before the voice sees them
@@ -890,12 +1279,16 @@ class CascadeCall(CallSession):
         run.tracker.add_segment(round_index, sentence, sent)
         run.spoken_text = f"{run.spoken_text} {sentence}".strip()
         run.marks.setdefault("first_text_to_voice", _now())
+        run.marks.setdefault(f"say{round_index}_first", _now())
         await stream.send_text(sent, flush=flush)
         await self._emit(run, "caption", sentence + " ")
 
     async def _pump(self, run: Run, stream: Any) -> None:
         async for chunk in stream.chunks():
             run.marks.setdefault("voice_first_audio", _now())
+            key = run.tracker.key_at(len(run.tracker.char_starts_ms))  # which round's words this audio begins with
+            if isinstance(key, int):
+                run.marks.setdefault(f"audio{key}_first", _now())
             run.tracker.add_audio(chunk.duration_ms, chunk.char_starts_ms)
             await self._emit(run, "audio", chunk.audio)
 
@@ -926,6 +1319,12 @@ class CascadeCall(CallSession):
                 run.audio_sent = True
                 run.marks["first_audio_sent"] = _now()
                 await self.emit("audio_begin", response_id=run.id, kind=run.kind)
+            # The voice may pad its audio with silence; the caller's wait is timed from the last sound.
+            begins = max(run.play_head, _now())
+            run.play_head = begins + len(payload) / (self.tts.sample_rate * 2)
+            sounding = _audible_seconds(payload, self.tts.sample_rate)
+            if sounding > 0:
+                run.busy_until = begins + sounding
             await self.channel.send_bytes(struct.pack("<I", run.id) + payload)
         elif kind == "caption":
             await self.emit("caption", role="agent", id=f"a{run.id}", text=payload, mode="append")

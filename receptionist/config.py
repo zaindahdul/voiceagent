@@ -159,6 +159,26 @@ class Settings:
     # Artificial delay per EHR call, to hear how the agent covers slow lookups.
     ehr_latency_ms: int = field(default_factory=lambda: _int("EHR_LATENCY_MS", 0))
 
+    # --- slow lookups (both engines; see lookups.py) ---------------------
+    # No call to the practice system is waited on for longer than this. When it runs
+    # out the caller is offered a text, a call back or another try instead of more waiting.
+    # A little over 12 s, so that a lookup that takes 12 s still lands.
+    lookup_timeout_s: float = field(default_factory=lambda: _float("LOOKUP_TIMEOUT_S", 13.0))
+    # A check-in is spoken once a lookup has run this long...
+    lookup_checkin_after_s: float = field(default_factory=lambda: _float("LOOKUP_CHECKIN_AFTER_S", 3.0))
+    # ...and in any case before the line has been quiet for this long. At most
+    # `lookup_max_checkins` per wait.
+    lookup_max_silence_s: float = field(default_factory=lambda: _float("LOOKUP_MAX_SILENCE_S", 2.0))
+    lookup_max_checkins: int = field(default_factory=lambda: _int("LOOKUP_MAX_CHECKINS", 2))
+    # Read the caller's record (by caller ID) and the schedule as the call connects.
+    lookup_prefetch: bool = field(default_factory=lambda: _bool("LOOKUP_PREFETCH", True))
+    # How long a read of the schedule may be reused within a call (0 = never reuse anything).
+    lookup_cache_s: float = field(default_factory=lambda: _float("LOOKUP_CACHE_S", 60.0))
+    # Cascade: start a lookup while the caller is still speaking, once it is inevitable.
+    lookup_early: bool = field(default_factory=lambda: _bool("LOOKUP_EARLY", True))
+    # Cascade: read a plain search for openings straight from the result, with no second model pass.
+    lookup_direct_offers: bool = field(default_factory=lambda: _bool("LOOKUP_DIRECT_OFFERS", True))
+
     # ------------------------------------------------------------------
     @property
     def access_problem(self) -> str:

@@ -39,6 +39,11 @@ def settings(tmp_path) -> Settings:
     s.nudge_first_s, s.nudge_second_s, s.nudge_final_s, s.nudge_patient_s = 0.25, 0.25, 0.25, 1.0
     s.hold_max_ms, s.hold_after_speech_end_ms = 250, 120
     s.ehr_latency_ms = 0
+    # Slow-lookup behaviour is pinned so that only the tests about it depend on it: nothing
+    # is fetched ahead of time or started from half a sentence unless a test turns it on.
+    s.lookup_prefetch = s.lookup_early = False
+    s.lookup_cache_s, s.lookup_direct_offers = 60.0, True
+    s.lookup_timeout_s, s.lookup_checkin_after_s, s.lookup_max_silence_s, s.lookup_max_checkins = 13.0, 3.0, 2.0, 2
     return s
 
 

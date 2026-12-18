@@ -12,7 +12,7 @@ import asyncio
 import math
 from typing import AsyncIterator, Callable
 
-from .brain import TextDelta, TurnDone
+from .brain import TextDelta, ToolStart, TurnDone
 from .stt import STTEvent, STTListener
 from .tts import SAMPLE_RATE, TTSChunk
 
@@ -106,15 +106,16 @@ def demo_script(messages: list[dict]) -> tuple[str, list[dict]]:
 
 
 class MockBrain:
-    def __init__(self, script: Script | None = None, *, first_token_delay: float = 0.0, word_delay: float = 0.0) -> None:
+    def __init__(self, script: Script | None = None, *, first_token_delay: float = 0.0, word_delay: float = 0.0, tool_delay: float = 0.0) -> None:
         self.script = script or demo_script
         self.first_token_delay = first_token_delay
         self.word_delay = word_delay
+        self.tool_delay = tool_delay  # how long a tool call takes to write, after it has begun
         self.calls: list[list[dict]] = []
         self.prewarmed = False
         self.system_notes_supported = True
 
-    async def stream(self, *, system: list[dict], messages: list[dict], tools: list[dict]) -> AsyncIterator[TextDelta | TurnDone]:
+    async def stream(self, *, system: list[dict], messages: list[dict], tools: list[dict]) -> AsyncIterator[TextDelta | ToolStart | TurnDone]:
         self.calls.append(messages)
         text, tool_uses = self.script(messages)
         if self.first_token_delay:
@@ -124,6 +125,10 @@ class MockBrain:
             yield TextDelta(word + (" " if index < len(pieces) - 1 else ""))
             if self.word_delay:
                 await asyncio.sleep(self.word_delay)
+        for use in tool_uses:
+            yield ToolStart(use["name"])
+            if self.tool_delay:
+                await asyncio.sleep(self.tool_delay)
         blocks: list[dict] = []
         if text:
             blocks.append({"type": "text", "text": text})

@@ -11,6 +11,10 @@ with and code cannot:
   fails unless `find_patient` has verified that patient on this call.
 * **Side-effect flag** - tools that change state are marked, so the cascade engine
   never runs them for a reply it is only drafting speculatively.
+
+A third thing lives here because every engine needs it: the practice system can be
+slow, so each call is bounded in time, read-only calls go through the call's
+`LookupCache` (lookups.py), and the lookups in one model turn run side by side.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from .ehr import EHR, EHRError, VISIT_TYPES
+from .lookups import summarize, timed_out
 
 
 @dataclass
@@ -34,6 +39,7 @@ class CallContext:
     verified: set[str] = field(default_factory=set)
     end_call_requested: bool = False
     end_call_reason: str = ""
+    cache: Any = None  # this call's LookupCache, when it has one
 
 
 @dataclass
@@ -43,6 +49,7 @@ class ToolOutcome:
     ok: bool
     data: dict
     ms: float
+    source: str = "system"  # "system" (a trip to the practice system), "cache", or "timeout"
 
     def to_json(self) -> str:
         return json.dumps(self.data, separators=(",", ":"), ensure_ascii=False)
@@ -56,6 +63,10 @@ class ToolSpec:
     required: list[str]
     handler: Callable[[CallContext, dict], dict]
     side_effect: bool = False
+    # Needs a patient verified on this call, so within one batch it waits for find_patient.
+    gated: bool = False
+    # Applied to a successful result for the call that asked, wherever the result came from.
+    on_result: Callable[[CallContext, dict], None] | None = None
 
     @property
     def schema(self) -> dict:
@@ -71,9 +82,11 @@ ToolListener = Callable[[ToolOutcome], Awaitable[None] | None]
 
 
 class ToolRegistry:
-    def __init__(self, ehr: EHR, latency_ms: int = 0) -> None:
+    def __init__(self, ehr: EHR, latency_ms: int = 0, timeout_s: float = 13.0) -> None:
         self.ehr = ehr
         self.latency_ms = latency_ms
+        # No call to the practice system is waited on for longer than this (0 = no limit).
+        self.timeout_s = timeout_s
         self._specs: dict[str, ToolSpec] = {}
         self._register_all()
 
@@ -91,17 +104,20 @@ class ToolRegistry:
             for s in self._specs.values()
         ]
 
-    def anthropic_tools(self) -> list[dict]:
-        """Tools for the Claude Messages API (inputs stream as generated; we validate them)."""
-        return [
-            {
-                "name": s.name,
-                "description": s.description,
-                "input_schema": s.schema,
-                "eager_input_streaming": True,
-            }
-            for s in self._specs.values()
-        ]
+    def anthropic_tools(self, *, direct_offers: bool = False) -> list[dict]:
+        """Tools for the Claude Messages API (inputs stream as generated; we validate them).
+
+        With `direct_offers` (the cascade engine, which speaks for itself), a search for
+        openings gains a flag the model sets when all it will do with the result is offer
+        the times: the engine then reads them out from the result with no second model pass.
+        """
+        tools = []
+        for s in self._specs.values():
+            schema = s.schema
+            if direct_offers and s.name == "find_open_slots":
+                schema = {**schema, "properties": {**schema["properties"], "offer_directly": _OFFER_DIRECTLY}}
+            tools.append({"name": s.name, "description": s.description, "input_schema": schema, "eager_input_streaming": True})
+        return tools
 
     # -- execution ------------------------------------------------------------
     async def call(self, name: str, args: Any, ctx: CallContext) -> ToolOutcome:
@@ -114,16 +130,83 @@ class ToolRegistry:
             clean = self._validate(spec, args)
         except EHRError as err:
             return ToolOutcome(name, args if isinstance(args, dict) else {}, False, err.to_dict(), _ms(started))
-        if self.latency_ms > 0:
-            await asyncio.sleep(self.latency_ms / 1000)
+        source = "system"
         try:
-            data = spec.handler(ctx, clean)
+            data, source = await asyncio.wait_for(self._obtain(spec, clean, ctx), self.timeout_s if self.timeout_s > 0 else None)
             ok = True
+        except asyncio.TimeoutError:
+            # A change that had not gone through is abandoned with the wait (nothing was
+            # written); a read carries on in the background in case it is asked for again.
+            data, ok, source = timed_out(spec.side_effect), False, "timeout"
         except EHRError as err:
             data, ok = err.to_dict(), False
         except Exception as err:  # never let a tool bug take the call down
             data, ok = {"error": "tool_failed", "message": f"The system had a problem ({type(err).__name__}). Apologize and offer to take a message."}, False
-        return ToolOutcome(name, clean, ok, data, _ms(started))
+        if ok and spec.on_result is not None:
+            spec.on_result(ctx, data)
+        if ok and not spec.side_effect:
+            say = summarize(name, data)
+            if say:
+                data = {**data, "say": say}
+        return ToolOutcome(name, clean, ok, data, _ms(started), source)
+
+    async def trip(self) -> None:
+        """One round trip to the practice system (the simulated one answers at once, plus `latency_ms`)."""
+        if self.latency_ms > 0:
+            await asyncio.sleep(self.latency_ms / 1000)
+
+    async def _fetch(self, spec: ToolSpec, ctx: CallContext, clean: dict) -> dict:
+        await self.trip()
+        return spec.handler(ctx, clean)
+
+    async def _obtain(self, spec: ToolSpec, clean: dict, ctx: CallContext) -> tuple[dict, str]:
+        if spec.side_effect or ctx.cache is None:
+            return await self._fetch(spec, ctx, clean), "system"
+        return await ctx.cache.get(spec.name, clean, lambda: self._fetch(spec, ctx, clean), lambda: spec.handler(ctx, clean))
+
+    async def call_batch(
+        self,
+        calls: list[tuple[str, Any]],
+        ctx: CallContext,
+        on_outcome: ToolListener | None = None,
+        runner: Callable[[str, Any], Awaitable[ToolOutcome]] | None = None,
+    ) -> list[ToolOutcome]:
+        """Run the tool calls of one model turn; results come back in the order they were asked.
+
+        Lookups that sit next to each other run side by side, so two slow reads cost the
+        time of one. A lookup that needs a verified patient waits for a `find_patient`
+        in the same group. Anything that changes state runs alone, in its place in the order.
+        `runner` replaces the plain call for an engine that wraps each one (logging, the UI).
+        """
+        outcomes: list[ToolOutcome | None] = [None] * len(calls)
+
+        async def run(index: int) -> None:
+            name, args = calls[index]
+            outcomes[index] = await (runner(name, args) if runner is not None else self.call(name, args, ctx))
+            if on_outcome is not None:
+                waiting = on_outcome(outcomes[index])
+                if waiting is not None:
+                    await waiting
+
+        def is_lookup(index: int) -> bool:
+            spec = self._specs.get(calls[index][0])
+            return spec is not None and not spec.side_effect
+
+        position = 0
+        while position < len(calls):
+            if not is_lookup(position):
+                await run(position)
+                position += 1
+                continue
+            end = position
+            while end < len(calls) and is_lookup(end):
+                end += 1
+            group = range(position, end)
+            for wave in ([i for i in group if not self._specs[calls[i][0]].gated], [i for i in group if self._specs[calls[i][0]].gated]):
+                if wave:
+                    await asyncio.gather(*(run(i) for i in wave))
+            position = end
+        return [outcome for outcome in outcomes if outcome is not None]
 
     @staticmethod
     def parse_arguments(raw: Any) -> Any:
@@ -191,15 +274,18 @@ class ToolRegistry:
         visit_help = "; ".join(f"{v.key} = {v.label} ({v.minutes} min)" for v in VISIT_TYPES.values())
 
         def find_patient(ctx: CallContext, a: dict) -> dict:
-            result = ehr.find_patient(
+            return ehr.find_patient(
                 first_name=a.get("first_name"),
                 last_name=a.get("last_name"),
                 date_of_birth=a.get("date_of_birth"),
                 phone=a.get("phone"),
             )
+
+        def verified(ctx: CallContext, result: dict) -> None:
+            # The gate opens for the call that asked, whether the record came from a trip
+            # to the practice system or from one this call had already read.
             if result.get("status") == "verified":
                 ctx.verified.add(result["patient"]["patient_id"])
-            return result
 
         self._add(
             ToolSpec(
@@ -219,6 +305,7 @@ class ToolRegistry:
                 },
                 required=[],
                 handler=find_patient,
+                on_result=verified,
             )
         )
 
@@ -269,6 +356,7 @@ class ToolRegistry:
                 properties={"patient_id": {"type": "string", "description": "From find_patient, e.g. P-1001."}},
                 required=["patient_id"],
                 handler=list_appointments,
+                gated=True,
             )
         )
 
@@ -429,6 +517,16 @@ class ToolRegistry:
 
     def _add(self, spec: ToolSpec) -> None:
         self._specs[spec.name] = spec
+
+
+_OFFER_DIRECTLY = {
+    "type": "boolean",
+    "description": (
+        "Set true when all you will do with the result is offer these times to the caller, which is the usual case: "
+        "the phone system then reads out the best two and asks which works, and you write nothing more this turn. "
+        "Leave it out when you need to see the result first, for example to book a time the caller already agreed to."
+    ),
+}
 
 
 def _ms(started: float) -> float:

@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable
 
 from .config import Settings
 from .ehr import EHR
+from .lookups import LookupCache
 from .tools import CallContext, ToolOutcome, ToolRegistry
 
 
@@ -189,6 +190,8 @@ class CallSession:
         self.channel = channel
         self.call_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
         self.ctx = CallContext(call_id=self.call_id, engine=self.engine, caller_phone=caller_phone)
+        if app.settings.lookup_cache_s > 0:
+            self.ctx.cache = LookupCache(app.ehr, ttl_s=app.settings.lookup_cache_s)
         self.log = CallLog(app.settings.log_dir, self.call_id)
         self.ended = asyncio.Event()
         self.end_reason = ""
@@ -213,17 +216,22 @@ class CallSession:
         self.log.write("note", level=level, message=message)
         await self.emit("event", level=level, message=message)
 
+    def start_prefetch(self) -> None:
+        """Read what this call will almost certainly need, now, while the greeting plays."""
+        if self.ctx.cache is not None and self.settings.lookup_prefetch:
+            self.ctx.cache.prefetch(self.app.registry.trip, self.ctx.caller_phone)
+
     async def announce_tool(self, outcome: ToolOutcome) -> None:
         """Show a completed tool call in the UI, and refresh the schedule if it changed something."""
         self.log.say("tool", f"{outcome.name}({json.dumps(outcome.args, ensure_ascii=False)}) -> {outcome.to_json()}")
-        await self.emit("tool", name=outcome.name, args=outcome.args, ok=outcome.ok, result=outcome.data, ms=outcome.ms)
+        await self.emit("tool", name=outcome.name, args=outcome.args, ok=outcome.ok, result=outcome.data, ms=outcome.ms, source=outcome.source)
         spec = self.app.registry.get(outcome.name)
         if spec is not None and spec.side_effect and outcome.ok and outcome.name != "end_call":
             await self.emit("ehr", **self.app.ehr.snapshot())
 
     async def run_tool(self, name: str, args: Any, *, announce: bool = True) -> ToolOutcome:
         outcome = await self.app.registry.call(name, args, self.ctx)
-        self.log.write("tool", name=name, args=outcome.args, ok=outcome.ok, result=outcome.data, ms=outcome.ms)
+        self.log.write("tool", name=name, args=outcome.args, ok=outcome.ok, result=outcome.data, ms=outcome.ms, source=outcome.source)
         if announce:
             await self.announce_tool(outcome)
         return outcome
@@ -239,6 +247,8 @@ class CallSession:
             return
         self.end_reason = reason
         self.ended.set()
+        if self.ctx.cache is not None:
+            self.ctx.cache.close()
         self.log.write("call_ended", reason=reason)
         self.log.close()
         await self.emit("ended", reason=reason)

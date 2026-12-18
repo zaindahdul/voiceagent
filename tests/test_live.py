@@ -273,3 +273,72 @@ async def test_failure_to_create_the_session_is_reported_clearly(app, channel, b
     error = browser.of("error")[0]["message"]
     assert "gpt-live" in error and "model access" in error
     assert browser.of("ended")
+
+
+# -- slow lookups ------------------------------------------------------------------------
+
+
+async def test_lookups_the_backend_asks_for_together_run_side_by_side(app, channel, browser):
+    import time
+
+    app.registry.latency_ms = 200
+    async with Harness(app, channel, browser) as h:
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 0})
+        h.backend_event("d1", {"type": "response.created"}, "ev2")
+        h.backend_event("d1", h.function_call("c1", "find_patient", last_name="Chen", date_of_birth="1988-03-14"), "ev3")
+        h.backend_event("d1", h.function_call("c2", "find_open_slots", appointment_type="cleaning"), "ev4")
+        began = time.perf_counter()
+        h.backend_event("d1", {"type": "response.completed"}, "ev5")
+        await h.until(lambda: h.conn.of("response.create"))
+        assert time.perf_counter() - began < 0.36, "two lookups, the time of one"
+        outputs = [e["item"]["call_id"] for e in h.conn.of("response.item.create")]
+        assert outputs == ["c1", "c2"], "results go back in the order they were asked for"
+
+
+async def test_a_long_delegation_is_checked_in_on_twice_and_then_called_off(app, channel, browser, settings):
+    from receptionist.lookups import CHECK_INS_FIRST, CHECK_INS_SECOND
+
+    settings.lookup_checkin_after_s, settings.lookup_max_silence_s, settings.lookup_timeout_s = 0.1, 0.8, 1.2
+    async with Harness(app, channel, browser) as h:
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 0})
+        # The voice acknowledges, then goes quiet while the backend works.
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_start"})
+        await asyncio.sleep(0.05)
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_end"})
+        await h.until(lambda: len(h.conn.of("session.instructions.append")) >= 1)
+        first = h.conn.of("session.instructions.append")[0]
+        assert CHECK_INS_FIRST[0] in first["content"] and first["delegation_id"] is None
+        assert "Do not state or guess any result" in first["content"]
+        # It says the check-in, and falls quiet again.
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_start"})
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_end"})
+        await h.until(lambda: len(h.conn.of("session.instructions.append")) >= 2)
+        assert CHECK_INS_SECOND[0][0] in h.conn.of("session.instructions.append")[1]["content"]
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_start"})
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_end"})
+        # Still nothing: at the limit the voice is told to stop waiting and offer a way out.
+        await h.until(lambda: len(h.conn.of("session.instructions.append")) >= 3, timeout=3)
+        sent = [e["content"] for e in h.conn.of("session.instructions.append")]
+        assert len(sent) == 3, "two check-ins, then the offer, and nothing after"
+        assert "Stop waiting" in sent[2] and "text or a call back" in sent[2]
+        await asyncio.sleep(0.5)
+        assert len(h.conn.of("session.instructions.append")) == 3
+
+
+async def test_a_delegation_that_finishes_promptly_gets_no_check_in(app, channel, browser, settings):
+    settings.lookup_checkin_after_s, settings.lookup_max_silence_s = 0.2, 0.9
+    async with Harness(app, channel, browser) as h:
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 0})
+        h.backend_event("d1", {"type": "response.created"}, "ev2")
+        h.backend_event("d1", {"type": "response.completed"}, "ev3")
+        await asyncio.sleep(0.6)
+        assert not [e for e in h.conn.of("session.instructions.append") if "lookup" in e["content"]]
+
+
+async def test_no_check_in_while_the_caller_is_talking(app, channel, browser, settings):
+    settings.lookup_checkin_after_s, settings.lookup_max_silence_s = 0.1, 0.8
+    async with Harness(app, channel, browser) as h:
+        await h.call.on_client_json({"type": "activity", "who": "user", "event": "speech_start"})
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 0})
+        await asyncio.sleep(0.6)
+        assert not h.conn.of("session.instructions.append")

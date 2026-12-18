@@ -20,6 +20,7 @@ import copy
 
 SILENCE_PLACEHOLDER = "(silence on the line)"
 CONNECTED_PLACEHOLDER = "(The call just connected.)"
+WAITING_PLACEHOLDER = "(The caller is waiting.)"
 
 
 class History:

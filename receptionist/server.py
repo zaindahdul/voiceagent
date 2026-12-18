@@ -67,7 +67,7 @@ SECURITY_HEADERS = {
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     ehr = EHR(timezone=settings.practice_timezone)
-    state = AppState(settings=settings, ehr=ehr, registry=ToolRegistry(ehr, latency_ms=settings.ehr_latency_ms))
+    state = AppState(settings=settings, ehr=ehr, registry=ToolRegistry(ehr, latency_ms=settings.ehr_latency_ms, timeout_s=settings.lookup_timeout_s))
 
     app = FastAPI(title="AI receptionist", docs_url=None, redoc_url=None, openapi_url=None)
     if _local_only(settings):

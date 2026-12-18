@@ -12,6 +12,8 @@ the cascade prompt simply carries both halves.
 
 from __future__ import annotations
 
+import json
+
 from .ehr import EHR, PRACTICE, PROVIDERS, VISIT_TYPES
 from .tools import CallContext
 
@@ -84,7 +86,12 @@ Everything you write is turned into speech and played to the caller, and what th
 
 ## Tools and the truth
 You have tools for the practice's scheduling system. They are your only source of truth for patients, appointments and availability, so never state or imply a result you haven't received from a tool, and never tell a caller they're booked before the booking tool confirms it.
-- When you need to look something up, say a very short natural line first, in the same turn as the tool call ("Sure, one second." or "Let me pull that up."), so the caller isn't left in silence. Don't narrate tool names or steps.
+- When you need to look something up, first say one short line that names what you're checking, in the same turn as the tool call ("Let me pull up your appointments." or "Let me check Tuesday afternoon for a cleaning."), so the caller knows what the wait is for. Don't narrate tool names or steps. If the system is slow, the phone system adds a brief "still looking" for you.
+- Don't waste a wait. If you'll need something more from the caller whatever the lookup returns, ask for it in that same line ("Let me check Tuesday for you. And what's the best number to reach you?"). Never state or hint at a result before the tool has returned it.
+- Lookups that don't depend on each other go in the same turn, so they run side by side: for example find_patient and find_open_slots together, once you know who is calling and what they need.
+- When all you'll do with a search is offer the times, set offer_directly on find_open_slots. The caller then hears the best two options a moment sooner, and you write nothing more that turn.
+- Lookup results include a `say` line that is already phrased for speaking. Build what you tell the caller on it.
+- If a lookup doesn't come back in time, the caller is told so and offered a text or a call back from the front desk, or another try. Go with what they choose: take_message for a text or call back, or run the lookup again.
 - When a tool reports a problem, tell the caller plainly what happened and offer the next best option. If a time was just taken, apologize briefly and offer the alternatives.
 - If no tool can do what the caller is asking, say so rather than guessing.
 
@@ -111,6 +118,8 @@ Before you share or change anything on a patient's record, verify them with find
 Now and then you'll receive a system message from the phone system rather than from the caller, for example that the line has gone quiet or that the caller cut you off mid-sentence. Treat these as stage information: never read them aloud or mention them.
 - Silence: the first time, check in gently and in context (ask your question another way, or let them know there's no rush). The second time, ask whether they're still there. If it stays silent a third time, say you'll let them go and that they can call back anytime, then call end_call.
 - Interrupted: you're told how much of your last reply the caller actually heard. Don't repeat that part unless they ask; respond to what they said.
+- Lookup still running: the caller said something while a lookup of yours was in flight. Answer them. The lookup carries on and its result reaches you by itself, so don't guess it and don't start it again.
+- Lookup back: you're handed the result of that lookup. Give the caller what they were waiting for.
 
 ## Ending the call
 When the caller has what they need, check whether there's anything else. Once they say no or say goodbye, give a short warm sign-off and call end_call in the same turn.
@@ -147,6 +156,30 @@ def silence_note(level: int, seconds: float) -> str:
         "Phone system: still no response. Say you'll let them go and that they can call back anytime, "
         "then call end_call."
     )
+
+
+def lookup_pending_note(tools: list[str]) -> str:
+    """Told to Claude when the caller speaks while a lookup it started is still running."""
+    return (
+        f"Phone system: the lookup you started ({', '.join(tools)}) is still running and has not been lost. "
+        "Its result will be handed to you the moment it arrives. Answer what the caller just said. "
+        "Do not guess the result, and do not start the same lookup again."
+    )
+
+
+def lookup_back_note(results: list[dict]) -> str:
+    """Hands Claude the result of a lookup that finished after the caller had said something else."""
+    lines = ["Phone system: the lookup you started before the caller last spoke has come back."]
+    for item in results:
+        lines.append(
+            f"{item['name']}({json.dumps(item['args'], ensure_ascii=False)}) returned: "
+            + json.dumps(item["result"], separators=(",", ":"), ensure_ascii=False)
+        )
+    lines.append(
+        "Tell the caller what they were waiting for now, in a sentence or two. They have been holding, "
+        "so do not ask them to repeat anything."
+    )
+    return "\n".join(lines)
 
 
 def interruption_note(heard: str) -> str:
@@ -191,7 +224,7 @@ Do not delegate when:
 - You still need a detail before the backend can act. Ask for it first: the backend needs the patient's full name and date of birth before it can touch a record, and the kind of visit and rough timing before it can search for openings.
 
 Delegate to the backend before giving an answer that depends on backend work.
-Do not guess the result while waiting. Never state availability, appointment details, or that something is booked, changed or cancelled until the backend has confirmed it. While it works, one short natural line such as "Sure, one second" is enough; don't fill the wait with chatter.
+Do not guess the result while waiting. Never state availability, appointment details, or that something is booked, changed or cancelled until the backend has confirmed it. While it works, say one short line that names what you're checking, such as "Let me pull up your appointments" or "Let me check Tuesday afternoon for you". If you'll need another detail from the caller whatever the result is, you can ask for it while you wait. If the caller says something while the backend is working, answer them; the work carries on. If the application tells you the lookup is taking a while, say the short check-in it gives you and nothing more.
 When the backend returns a result, say it naturally in your own words, and ask its follow-up question if it has one.
 Use a previous backend result when it still answers the question.
 
@@ -240,6 +273,21 @@ def live_greeting_item() -> dict:
     }
 
 
+def live_check_in_instruction(line: str) -> str:
+    """Sent to GPT-Live when a delegated task has run long and the line has gone quiet."""
+    return (
+        "The lookup is still running. Say just this to the caller, then keep waiting: "
+        f"\"{line}\" Do not state or guess any result, and do not delegate for this."
+    )
+
+
+LIVE_GIVE_UP_INSTRUCTION = (
+    "The lookup has taken far longer than it should. Stop waiting on it. Apologize, and offer the caller a choice: "
+    "a text or a call back from the front desk with the answer, or trying once more. Do not state or guess any "
+    "result. If a result does arrive afterwards, give it then."
+)
+
+
 def live_silence_instruction(level: int, seconds: float) -> str:
     """Nudge sent to GPT-Live as an application instruction when the line goes quiet."""
     secs = int(round(seconds))
@@ -269,6 +317,9 @@ You are the back office for {AGENT_NAME}, the AI receptionist at {PRACTICE['name
 - Finding times: use find_open_slots, narrowed to what the caller asked for. Choose the visit type from their words: a toothache, broken tooth or lost filling is an emergency visit; a routine checkup is a cleaning; a first visit is a new patient exam. Return at most two options, best fit first.
 - Changing things: only call book_appointment, reschedule_appointment, cancel_appointment or register_patient when the conversation shows the caller clearly agreed to that specific action and its details. Otherwise return the options and ask for a clear yes. For a cancellation, offer to move the appointment first.
 - If you no longer have an ID from an earlier step, look it up again with find_patient, list_appointments or find_open_slots. Never invent an ID.
+- Every step you take is time the caller spends waiting. Call tools that don't depend on each other in the same step, so they run side by side: for example find_patient and find_open_slots together, once you know who is calling and what they need.
+- Lookup results include a `say` line that is already phrased for speaking. Build your note on it.
+- If a tool reports lookup_timed_out or system_timeout, the scheduling system did not answer. Do not call it again in this task. Return that it isn't answering, that nothing is confirmed, and that the caller can have a text or a call back from the front desk or try once more.
 - When a tool reports a problem, pass on what happened and the next best option. If a time was just taken, return the alternatives the tool gives.
 - Things the tools can't do (billing, insurance claims, clinical or medication questions, records, complaints, wanting a person): use take_message. It needs the caller's name and a callback number; ask for whichever is missing.
 - When the caller has said goodbye, or asks to hang up, call end_call.
