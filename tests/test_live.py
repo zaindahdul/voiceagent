@@ -325,6 +325,51 @@ async def test_what_the_caller_adds_during_a_lookup_goes_to_the_backend_with_the
         assert "could you make it an afternoon" in note["content"][0]["text"] and "I'd like to book" not in note["content"][0]["text"]
 
 
+async def test_an_addition_from_the_caller_starts_a_new_wait_with_its_own_check_ins(app, channel, browser, settings, monkeypatch):
+    """On a real call the first wait had used up the check-ins, and the extra lookup ran for eleven seconds in silence."""
+    from receptionist.engines import live
+    from receptionist.lookups import CHECK_INS_FIRST
+
+    monkeypatch.setattr(live, "_ADDED_QUIET_S", 0.05)
+    settings.lookup_checkin_after_s, settings.lookup_max_silence_s, settings.lookup_timeout_s = 0.1, 0.8, 30
+    app.registry.latency_ms = 100
+    async with Harness(app, channel, browser) as h:
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 8_000})
+        await h.until(lambda: len(h.conn.of("session.instructions.append")) >= 1)
+        assert CHECK_INS_FIRST[0] in h.conn.of("session.instructions.append")[0]["content"]
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_start"})  # she says it, and the caller answers
+        h.conn.push(_heard(" Actually, could you make it the following week instead", 12_000, 1))
+        h.backend_event("d1", {"type": "response.created"}, "ev2")
+        h.backend_event("d1", h.function_call("c1", "find_open_slots", appointment_type="cleaning"), "ev3")
+        h.backend_event("d1", {"type": "response.completed"}, "ev4")
+        await h.until(lambda: h.conn.of("response.create"))
+        assert "the following week" in h.conn.of("response.item.create")[-1]["item"]["content"][0]["text"]
+        # The backend goes back to work on what they added, and it is slow. (A change, because a
+        # second search would be answered at once from the schedule the first one read.)
+        app.registry.latency_ms = 1500
+        h.backend_event("d1", {"type": "response.created"}, "ev5")
+        h.backend_event("d1", h.function_call("c2", "take_message", caller_name="Sarah Chen", callback_number="4155550134", message="Move the cleaning."), "ev6")
+        h.backend_event("d1", {"type": "response.completed"}, "ev7")
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_end"})
+        await h.until(lambda: len(h.conn.of("session.instructions.append")) >= 2)
+        again = h.conn.of("session.instructions.append")[1]["content"]
+        assert CHECK_INS_FIRST[1] in again, "a first check-in again, not the second half of the old wait"
+
+
+async def test_a_thank_you_said_while_waiting_is_not_passed_to_the_backend(app, channel, browser, monkeypatch):
+    from receptionist.engines import live
+
+    monkeypatch.setattr(live, "_ADDED_QUIET_S", 0.05)
+    async with Harness(app, channel, browser) as h:
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 8_000})
+        h.conn.push(_heard(". Thanks, Maya", 9_000, 1))
+        h.backend_event("d1", {"type": "response.created"}, "ev2")
+        h.backend_event("d1", h.function_call("c1", "find_open_slots", appointment_type="cleaning"), "ev3")
+        h.backend_event("d1", {"type": "response.completed"}, "ev4")
+        await h.until(lambda: h.conn.of("response.create"))
+        assert [e["item"]["type"] for e in h.conn.of("response.item.create")] == ["function_call_output"]
+
+
 async def test_a_lookup_nobody_spoke_during_goes_back_at_once_and_alone(app, channel, browser):
     import time
 

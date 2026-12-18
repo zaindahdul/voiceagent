@@ -189,6 +189,15 @@ How to follow it:
 - When the script is finished and she has answered your last line, reply with exactly DONE and nothing else. If the script ends with a goodbye, say the goodbye first."""
 
 
+def spoken(reply: str) -> str:
+    """What the caller's model decided to say: the last line of its reply.
+
+    It is asked for the words alone, and now and then writes a line of working above them.
+    """
+    lines = [line.strip() for line in reply.strip().splitlines() if line.strip()]
+    return lines[-1].strip('"') if lines else ""
+
+
 def quoted(step: str) -> str:
     """The words a script step puts in quotes."""
     found = re.search(r'"([^"]+)"', step)
@@ -380,7 +389,13 @@ async def place_call(browser: Any, engine: str, scenario: dict, all_scenarios: l
         silent_after = SILENT_AFTER.get(sid)
 
         await page.click("#call")
-        await page.wait_for_function("document.querySelector('#status').dataset.state === 'live'", timeout=30000)
+        # Up, or refused: the page says why in its banner (a key missing, the voice session not starting).
+        await page.wait_for_function(
+            "document.querySelector('#status').dataset.state === 'live' || (!document.querySelector('#banner').hidden && document.querySelector('#status').dataset.state === 'idle')",
+            timeout=30000,
+        )
+        if await page.evaluate("document.querySelector('#status').dataset.state") != "live":
+            raise RuntimeError("the call did not start: " + (await page.inner_text("#banner")).strip())
         call = Call(page)
         lines = waits = 0
         finished = False
@@ -445,7 +460,7 @@ async def place_call(browser: Any, engine: str, scenario: dict, all_scenarios: l
             where = "[She is still looking something up.]" if call.delegations_open else "[She has stopped speaking and is waiting for you.]"
             asked = _merged(transcript)
             asked[-1]["text"] += " " + where
-            reply = (await caller_line(brain, persona, asked)).strip()
+            reply = spoken(await next_line(brain, persona, asked))
             word = reply.strip(" .!").upper()
             if word == "WAIT" or not reply:
                 waits += 1
@@ -504,6 +519,15 @@ async def place_call(browser: Any, engine: str, scenario: dict, all_scenarios: l
         result["folder"] = str(folders[-1])
         (folders[-1] / "caller.json").write_text(json.dumps(result, indent=1, ensure_ascii=False), encoding="utf-8")
     return result
+
+
+async def next_line(brain: ClaudeBrain, persona: str, transcript: list[dict]) -> str:
+    """The caller's next line. One dropped connection must not cost a whole call, so it is asked twice if need be."""
+    try:
+        return await caller_line(brain, persona, transcript)
+    except Exception:
+        await asyncio.sleep(0.5)
+        return await caller_line(brain, persona, transcript)
 
 
 def _merged(transcript: list[dict]) -> list[dict]:

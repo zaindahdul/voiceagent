@@ -64,6 +64,8 @@ _ADDED_AFTER_MS = 300
 _ADDED_SETTLE_S = 1.6
 _ADDED_QUIET_S = 0.8
 _ADDED_WAIT_S = 3.5
+# Said while waiting, and not a change to anything: not worth the backend's attention.
+_COURTESIES = {"thanks", "thank", "you", "okay", "ok", "please", "great", "perfect", "alright", "sure", "maya", "so", "much", "mm", "hm", "hmm", "uh", "huh", "take", "your", "time"}
 _DONE_EVENTS = {"response.completed", "response.incomplete", "response.failed", "response.cancelled"}
 # Hanging up is the voice model's call (it delegates to the backend, which runs end_call), and
 # on real calls it sometimes signs off and then never asks. Once both sides have said goodbye
@@ -113,6 +115,8 @@ class _BackendTurn:
     gave_up: bool = False  # the voice has been told to stop waiting
     offset_ms: float = float("inf")  # where on the session's clock the task was handed off (unknown: nothing counts as later)
     added: str = ""  # what the caller has said since then, not yet passed to the backend
+    extended: int = 0  # times the caller's additions have given the backend more to do
+    wait_from: float = 0.0  # when the latest of those began (0: the wait began with the task)
 
 
 class LiveCall(CallSession):
@@ -525,14 +529,23 @@ class LiveCall(CallSession):
         first, (second, more) = self.check_ins.start()
         lines = [first, second, more][: {0: 0, 1: 1}.get(max(0, s.lookup_max_checkins), 3)]
         spoken = 0
+        extended = turn.extended
         while self._turns.get(delegation_id) is turn and not self._closing and not turn.gave_up:
             await asyncio.sleep(0.1)
             if self._goodbyes_said():
                 # The call is over bar the hanging up, which is what this task is. On a real call
                 # she said "Take care", then "Still pulling that up for you" twice while it ran.
                 continue
+            if turn.extended != extended:
+                # The caller added to the request and the backend has gone back to work on it. That
+                # is a new wait: on a real call the first one had used up every check-in, and the
+                # second ran for eleven seconds in silence.
+                extended = turn.extended
+                first, (second, more) = self.check_ins.start()
+                lines = [first, second, more][: {0: 0, 1: 1}.get(max(0, s.lookup_max_checkins), 3)]
+                spoken = 0
             now = _now()
-            age = now - turn.started
+            age = now - (turn.wait_from or turn.started)
             # The tool results are back with the backend, which is writing its answer.
             answering = turn.tools_running == 0 and turn.handed_back_at > 0 and now - turn.handed_back_at < _ANSWER_GRACE_S
             if s.lookup_timeout_s > 0 and age >= s.lookup_timeout_s and not (turn.tools_running or answering):
@@ -543,7 +556,7 @@ class LiveCall(CallSession):
                 continue
             # Same rule as the cascade: the first once the lookup has run a few seconds (but
             # not on top of what was just said), either one before the silence gets long.
-            quiet = now - max(self._quiet_since, turn.started)
+            quiet = now - max(self._quiet_since, turn.wait_from or turn.started)
             gap = max(0.3, s.lookup_max_silence_s - _SPEAK_LAG_S)
             if quiet < gap and not (spoken == 0 and age >= s.lookup_checkin_after_s and quiet >= min(1.0, gap)):
                 continue
@@ -614,6 +627,7 @@ class LiveCall(CallSession):
             # The backend only knows what was said up to the hand-off. Tell it the rest with the
             # results, so its next step (a narrower search, say) takes it into account.
             self.log.write("caller_added", text=added)
+            turn.extended, turn.wait_from = turn.extended + 1, _now()
             await self._send(
                 {
                     "type": "response.item.create",
@@ -645,6 +659,8 @@ class LiveCall(CallSession):
                 break
             await asyncio.sleep(0.05)
         added, turn.added = " ".join(turn.added.split()), ""
+        if set(re.findall(r"[a-z']+", added.lower())) <= _COURTESIES:
+            return ""  # "Thanks, Maya." or nothing at all
         return added[:400]
 
     # -- Claude as the delegate (client delegation) ---------------------------------
