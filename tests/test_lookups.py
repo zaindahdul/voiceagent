@@ -31,7 +31,7 @@ class Trips:
         self.seconds = seconds
         registry.trip = self._trip  # type: ignore[method-assign]
 
-    async def _trip(self) -> None:
+    async def _trip(self, ctx=None) -> None:
         self.count += 1
         await asyncio.sleep(self.seconds)
 

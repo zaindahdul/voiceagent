@@ -33,6 +33,17 @@
             <select id="caller"></select>
           </div>
           <button id="call" class="primary" type="button" disabled>Start call</button>
+          <!-- Test runs (local only): pick a scenario to record the call and time every turn -->
+          <div class="test-controls" id="test-controls" hidden>
+            <div class="field">
+              <label class="label" for="test-scenario">Test run</label>
+              <select id="test-scenario"></select>
+            </div>
+            <div class="field">
+              <label class="label" for="test-delay">Lookup delay</label>
+              <select id="test-delay" title="Added to every lookup the receptionist makes on this call"></select>
+            </div>
+          </div>
           <p class="hint" id="engine-hint"></p>
           <p class="hint" id="call-limit" hidden></p>
         </div>
@@ -59,6 +70,27 @@
 
       <!-- Right: who to play, what the books say, how fast it answered -->
       <aside class="side" aria-label="Behind the call">
+        <div class="card test" id="test-card" hidden>
+          <div class="card-head">
+            <h2 id="test-title">Test run</h2>
+            <span class="muted">Recorded and timed</span>
+          </div>
+          <div class="script" id="test-script"></div>
+          <div id="test-results" hidden>
+            <h3>This call</h3>
+            <table class="turns">
+              <thead><tr><th title="Turn number and where it is in the recording">Turn</th><th>Response</th><th>What happened</th></tr></thead>
+              <tbody id="test-turns"></tbody>
+            </table>
+            <p class="muted" id="test-no-turns">No turns yet. A turn is counted when you speak and she answers.</p>
+            <p class="test-summary" id="test-summary"></p>
+            <h3 id="test-silences-head" hidden>Silences over 2 seconds</h3>
+            <ul class="silences" id="test-silences"></ul>
+          </div>
+          <p class="hint" id="test-status" role="status"></p>
+          <p class="hint">Response runs from the end of your last sound to the start of hers. Both are read off the audio in this browser, the same way on every engine. Each test run resets the schedule first and is saved under <code>logs/tests</code>.</p>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <h2>Patients to play</h2>
@@ -82,7 +114,7 @@
           <div id="messages"></div>
         </div>
 
-        <div class="card">
+        <div class="card" id="latency-card">
           <h2>Response time</h2>
           <div class="latency">
             <div class="hero">

@@ -40,6 +40,10 @@ class CallContext:
     end_call_requested: bool = False
     end_call_reason: str = ""
     cache: Any = None  # this call's LookupCache, when it has one
+    # Set only on a test run (testbench.py): a delay for this call's lookups in place of
+    # EHR_LATENCY_MS, and something to tell when each tool call starts and returns.
+    lookup_delay_s: float | None = None
+    tool_watcher: Any = None
 
 
 @dataclass
@@ -121,6 +125,17 @@ class ToolRegistry:
 
     # -- execution ------------------------------------------------------------
     async def call(self, name: str, args: Any, ctx: CallContext) -> ToolOutcome:
+        watcher = ctx.tool_watcher
+        if watcher is None:
+            return await self._call(name, args, ctx)
+        entry, outcome = watcher.tool_started(name), None
+        try:
+            outcome = await self._call(name, args, ctx)
+            return outcome
+        finally:
+            watcher.tool_finished(entry, outcome)  # no outcome: the call was cancelled part-way
+
+    async def _call(self, name: str, args: Any, ctx: CallContext) -> ToolOutcome:
         started = time.perf_counter()
         spec = self._specs.get(name)
         if spec is None:
@@ -150,13 +165,19 @@ class ToolRegistry:
                 data = {**data, "say": say}
         return ToolOutcome(name, clean, ok, data, _ms(started), source)
 
-    async def trip(self) -> None:
-        """One round trip to the practice system (the simulated one answers at once, plus `latency_ms`)."""
-        if self.latency_ms > 0:
-            await asyncio.sleep(self.latency_ms / 1000)
+    async def trip(self, ctx: CallContext | None = None) -> None:
+        """One round trip to the practice system.
+
+        The simulated one answers instantly; this is how a slow one is rehearsed:
+        `latency_ms` for every call, or a test run's own delay for its call (testbench.py).
+        """
+        delay_s = self.latency_ms / 1000 if ctx is None or ctx.lookup_delay_s is None else ctx.lookup_delay_s
+        if delay_s > 0:
+            await asyncio.sleep(delay_s)
 
     async def _fetch(self, spec: ToolSpec, ctx: CallContext, clean: dict) -> dict:
-        await self.trip()
+        if spec.name != "end_call":  # hanging up is not a lookup
+            await self.trip(ctx)
         return spec.handler(ctx, clean)
 
     async def _obtain(self, spec: ToolSpec, clean: dict, ctx: CallContext) -> tuple[dict, str]:

@@ -99,6 +99,28 @@ button.primary[data-on="true"] { background: var(--critical); border-color: var(
   .controls .hint { margin-top: 0; }
 }
 
+/* Test runs: a second row under the call controls, and a card with the script and the timings. */
+.test-controls { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, 240px); gap: 0 14px; margin-top: 12px; }
+.test h3 { font-size: 12px; font-weight: 650; margin: 14px 0 6px; }
+.test .script { font-size: 13px; }
+.test .script ol, .test .script ul, .silences { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+.test .script p + p { margin-top: 6px; }
+.test .script .muted { font-size: 12px; margin-top: 10px; }
+.test-note { border-left: 3px solid var(--warning); padding-left: 10px; }
+.turns td.when { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-2); }
+.turns td.response { white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 650; }
+.turns tr.open td.response { font-weight: 400; color: var(--text-2); }
+.turns td.detail div + div { margin-top: 2px; }
+.turns .flag, .silences li.dead { color: var(--critical); }
+.test-summary { font-size: 12px; margin-top: 10px; }
+#test-status { overflow-wrap: anywhere; }
+#test-status:empty { display: none; }
+.test-summary:empty { display: none; }
+.silences { font-size: 12px; font-variant-numeric: tabular-nums; }
+@media (max-width: 720px) {
+  .test-controls { grid-template-columns: minmax(0, 1fr); gap: 12px 0; }
+}
+
 /* The engine choice is a segmented control: one of three, always visible. */
 .engines { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 3px; padding: 3px; min-height: 38px; background: var(--surface-2); border-radius: var(--control); }
 .engine { border: 0; background: transparent; padding: 5px 8px; border-radius: 6px; color: var(--text-2); font-weight: 550; white-space: normal; line-height: 1.25; }

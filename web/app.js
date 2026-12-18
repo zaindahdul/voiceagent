@@ -1,5 +1,6 @@
 // The test bench page: starts calls, renders what happens, measures response time.
-import { LatencyMeter, PcmPlayer, VoiceDetector, createInputContext, openMicrophone } from "/static/audio.js";
+import { AGENT_SOUND, LatencyMeter, PcmPlayer, VoiceDetector, createInputContext, openMicrophone } from "/static/audio.js";
+import { initTestPanel, startTestRun } from "/static/bench.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, className, text) => {
@@ -348,6 +349,7 @@ class Call {
     this.pausedFor = 0;
     this.noPause = new Set();
     this.stopped = false;
+    this.test = startTestRun(this); // records and times the call when a test scenario is picked; otherwise does nothing
   }
 
   get connected() {
@@ -376,7 +378,7 @@ class Call {
     this.ws.addEventListener("message", (event) => this.onMessage(event));
     this.ws.addEventListener("close", () => this.stop("Disconnected"));
 
-    const start = { type: "start", engine: this.engine, caller_phone: this.callerPhone || null };
+    const start = { type: "start", engine: this.engine, caller_phone: this.callerPhone || null, test: this.test.options };
     if (this.live) start.sdp = await this.offer();
     this.send(start);
   }
@@ -389,6 +391,7 @@ class Call {
       const audio = $("remote-audio");
       audio.srcObject = stream;
       audio.play().catch(() => banner("Click anywhere to allow audio playback.", "info"));
+      this.test.setAgentStream(stream);
       // Watch the receptionist's audio so we know when it starts and stops speaking.
       this.monitor = new VoiceDetector(
         this.ctx,
@@ -403,8 +406,9 @@ class Call {
             this.agentStopped(lastLoud);
           },
         },
-        { sendAudio: false, adaptive: false, minDb: -50, onsetFrames: 2, hangMs: 450 },
+        AGENT_SOUND,
       );
+      this.test.watch(this.monitor, "agent");
     });
     for (const track of this.mic.getAudioTracks()) pc.addTrack(track, this.mic);
     // The event channel must exist before the offer is created.
@@ -469,6 +473,7 @@ class Call {
       },
       { sendAudio: !this.live, chunkMs: 40 },
     );
+    this.test.watch(this.detector, "caller");
   }
 
   agentStarted(t) {
@@ -565,6 +570,9 @@ class Call {
         banner(msg.message, "info");
         log(msg.message);
         break;
+      case "bench":
+        this.test.onServer(msg);
+        break;
       case "ended":
         this.stop(msg.reason);
         break;
@@ -591,8 +599,10 @@ class Call {
           this.agentStopped(performance.now());
         },
       });
+      await this.test.watchPlayer(this.player);
     }
     this.startMicrophone();
+    this.test.begin(msg);
     setStatus("live", "On a call");
     setFloor("listening");
     $("models").textContent = Object.entries(msg.models || {})
@@ -611,6 +621,7 @@ class Call {
   stop(reason) {
     if (this.stopped) return;
     this.stopped = true;
+    this.test.end(); // first, while the audio it records is still there
     for (const part of [this.detector, this.monitor, this.player]) {
       try {
         if (part) part.close();
@@ -696,6 +707,7 @@ async function init() {
   $("practice").textContent = config.practice;
   document.title = config.practice + " \u00B7 AI receptionist test bench";
   renderEngines();
+  initTestPanel(config);
   renderSchedule(config.ehr);
   renderLatency();
   if (config.mock) banner("Mock mode: providers are simulated, so you will hear beeps instead of a voice.", "info");

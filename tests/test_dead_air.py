@@ -60,9 +60,9 @@ def count_trips(app) -> list[float]:
     trips: list[float] = []
     plain = app.registry.trip
 
-    async def trip() -> None:
+    async def trip(ctx=None) -> None:
         trips.append(time.perf_counter())
-        await plain()
+        await plain(ctx)
 
     app.registry.trip = trip
     return trips
