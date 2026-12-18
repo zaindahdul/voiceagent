@@ -27,6 +27,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import HTTPConnection
 
+from . import testbench
 from .calls import AppState, CallSession, ClientChannel
 from .config import WEB_DIR, Settings, get_settings
 from .ehr import EHR, PRACTICE
@@ -128,6 +129,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "tts": settings.eleven_tts_model,
             },
             "nudge_seconds": [settings.nudge_first_s, settings.nudge_second_s, settings.nudge_final_s],
+            "test": testbench.page_options(settings),
             "ehr": ehr.snapshot(),
         }
 
@@ -145,6 +147,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Test hook: the next booking attempt finds its slot was just taken."""
         ehr.fail_next_booking = True
         return {"armed": True}
+
+    @app.put("/api/test/recording/{call_id}", dependencies=guarded)
+    async def test_recording(call_id: str, request: Request) -> dict:
+        """The browser's recording of a test call, saved next to that call's timings."""
+        target = testbench.recording_file(settings, call_id, request.headers.get("content-type", ""))
+        if target is None:
+            raise HTTPException(status_code=404, detail="No test run with that call id.")
+        part, size = target.with_name(target.name + ".part"), 0
+        try:
+            with open(part, "wb") as out:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > testbench.MAX_RECORDING_BYTES:
+                        raise HTTPException(status_code=413, detail="Recording too large.")
+                    out.write(chunk)
+            if not size:
+                raise HTTPException(status_code=400, detail="Empty recording.")
+            part.replace(target)
+        finally:
+            part.unlink(missing_ok=True)
+        return {"saved": testbench.shown(target)}
 
     @app.websocket("/ws/call")
     async def call_socket(ws: WebSocket) -> None:
@@ -177,6 +200,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return
 
         call = _make_call(state, channel, engine, _caller_phone(start.get("caller_phone")))
+        test_run = testbench.attach(call, engine, start.get("test"), settings)  # None for an ordinary call
         state.calls[call.call_id] = call
         runner = asyncio.ensure_future(call.run(start))
         reader = asyncio.ensure_future(_pump_client(ws, call))
@@ -200,6 +224,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             state.calls.pop(call.call_id, None)
+            if test_run is not None:
+                test_run.finish()
             try:
                 await asyncio.wait_for(ws.close(), timeout=5)  # a stalled browser must not hold the handler
             except Exception:
@@ -267,6 +293,9 @@ async def _pump_client(ws: WebSocket, call: CallSession) -> None:
             if isinstance(payload, dict):
                 if payload.get("type") == "ehr":
                     await _ehr_action(call, payload.get("action"))
+                elif payload.get("type") == "bench":
+                    if call.bench is not None:  # sound timings from the page, on a test run
+                        call.bench.from_page(payload)
                 else:
                     await call.on_client_json(payload)
 

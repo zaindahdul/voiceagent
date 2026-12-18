@@ -245,11 +245,38 @@ This is the part GPT-Live gives you for free and a cascade has to earn.
 - **Not done:** telephony, persistence (the EHR resets on restart), multi-language,
   and recorded human callers (the spoken benchmark below uses synthesized voices).
 
+## Testing it by hand
+
+The same one command, `python -m receptionist`. On the page, pick a scenario under
+**Test run** and press **Start call**: the script to follow appears on the right, the
+call is recorded, and every turn is timed as it happens.
+
+- **Lookup delay** adds a fixed wait to every tool call on that call (none, 2, 6, 12
+  or 30 seconds), on either engine. The app has no lookup timeout of its own, so 30
+  seconds stands in for one.
+- **What is measured.** Response time runs from the end of the caller's last sound to
+  the start of the receptionist's audio. Both are read off the audio in the browser by
+  the same detector on every engine: the end of the last loud 10 ms microphone frame
+  (12 dB over the room's noise floor), and the first of two loud frames in her audio on
+  its way to the speakers. Lookup turns add the tool's start and end, the time to her
+  acknowledgment and to the result, and the longest silence while it ran. Any silence
+  over 2 seconds is listed.
+- **What is saved.** `logs/tests/<call id>_<engine>_delay-<n>s_<scenario>/` holds
+  `recording.wav` (left channel the caller, right the receptionist), `session.json`
+  (timeline, per-turn numbers, transcript, tool calls) and the engine's call log.
+- **The checklist** is [MANUAL_TESTS.md](MANUAL_TESTS.md): ten scenarios, each with
+  what to say and what a pass sounds like.
+- **The summary.** `python evals/manual_summary.py` prints, per engine and scenario,
+  p50 and p95 response time, the longest dead air, silences over 2 seconds, and any
+  turn where she seemed to state a result before the lookup returned.
+
+Test runs are for a local server only: a shared deployment offers none of this.
+
 ## Tests
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                               # 163 tests, no keys or network needed
+pytest                               # 189 tests, no keys or network needed
 ```
 
 The turn-taking tests (`tests/test_cascade.py`) drive the engine with fake
@@ -300,9 +327,11 @@ None of this is needed to run it or talk to it.
 ```
 receptionist/
   server.py  calls.py  config.py  prompts.py  tools.py  history.py  text.py  normalize.py  turn.py
+  testbench.py            manual test runs: lookup delay, recording, per-turn timing
   engines/   live.py  cascade.py  brain.py  stt.py  tts.py  mock.py
   ehr/       store.py
-web/         index.html  app.js  audio.js  style.css  worklets/  (+ gate.html, setup.html when hosted)
+web/         index.html  app.js  audio.js  bench.js  style.css  test-scenarios.json  worklets/
+             (+ gate.html, setup.html when hosted)
 main.py      entry point Vercel imports (turns on the hosted defaults)
 tests/       evals/
 ```

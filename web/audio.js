@@ -3,9 +3,15 @@
 const WORKLETS = "/static/worklets/";
 
 /** Convert a time on an AudioContext's clock to the page's performance.now() clock. */
-function toPageTime(ctx, contextTime) {
+export function toPageTime(ctx, contextTime) {
   return performance.now() - (ctx.currentTime - contextTime) * 1000;
 }
+
+/**
+ * How the receptionist's audio is judged to be sounding, whichever engine produced it:
+ * two 10 ms frames in a row above -50 dBFS start it, 450 ms without one ends it.
+ */
+export const AGENT_SOUND = { sendAudio: false, adaptive: false, minDb: -50, onsetFrames: 2, hangMs: 450 };
 
 export async function openMicrophone() {
   // The browser's echo canceller is what lets this work on open speakers: it
@@ -24,7 +30,8 @@ export async function createInputContext() {
 }
 
 /**
- * Watches an audio stream for sound starting and stopping.
+ * Watches audio for sound starting and stopping: a MediaStream (the microphone, the far
+ * end of a WebRTC call) or a node already in `ctx` (this page's own player).
  * For the microphone it can also deliver 16 kHz PCM16 frames.
  *
  * handlers: onAudio(ArrayBuffer), onStart(t), onEnd(t, lastLoudT), onVoice(lastLoudT), onLevel(db)
@@ -33,7 +40,8 @@ export async function createInputContext() {
 export class VoiceDetector {
   constructor(ctx, stream, handlers, options) {
     this.ctx = ctx;
-    this.source = ctx.createMediaStreamSource(stream);
+    this.borrowed = stream instanceof AudioNode; // someone else's node: only ever undo our own connection to it
+    this.source = this.borrowed ? stream : ctx.createMediaStreamSource(stream);
     this.node = new AudioWorkletNode(ctx, "voice-capture", {
       numberOfInputs: 1,
       numberOfOutputs: 1,
@@ -64,7 +72,8 @@ export class VoiceDetector {
   close() {
     this.node.port.onmessage = null;
     try {
-      this.source.disconnect();
+      if (this.borrowed) this.source.disconnect(this.node);
+      else this.source.disconnect();
       this.node.disconnect();
       this.sink.disconnect();
     } catch (_) {

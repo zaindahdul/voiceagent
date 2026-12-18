@@ -34,6 +34,10 @@ class CallContext:
     verified: set[str] = field(default_factory=set)
     end_call_requested: bool = False
     end_call_reason: str = ""
+    # Set only on a test run (testbench.py): a delay for this call's lookups in place of
+    # EHR_LATENCY_MS, and something to tell when each tool call starts and returns.
+    lookup_delay_s: float | None = None
+    tool_watcher: Any = None
 
 
 @dataclass
@@ -105,6 +109,17 @@ class ToolRegistry:
 
     # -- execution ------------------------------------------------------------
     async def call(self, name: str, args: Any, ctx: CallContext) -> ToolOutcome:
+        watcher = ctx.tool_watcher
+        if watcher is None:
+            return await self._call(name, args, ctx)
+        entry, outcome = watcher.tool_started(name), None
+        try:
+            outcome = await self._call(name, args, ctx)
+            return outcome
+        finally:
+            watcher.tool_finished(entry, outcome)  # no outcome: the call was cancelled part-way
+
+    async def _call(self, name: str, args: Any, ctx: CallContext) -> ToolOutcome:
         started = time.perf_counter()
         spec = self._specs.get(name)
         if spec is None:
@@ -114,8 +129,10 @@ class ToolRegistry:
             clean = self._validate(spec, args)
         except EHRError as err:
             return ToolOutcome(name, args if isinstance(args, dict) else {}, False, err.to_dict(), _ms(started))
-        if self.latency_ms > 0:
-            await asyncio.sleep(self.latency_ms / 1000)
+        # The simulated EHR answers instantly; this is how a slow one is rehearsed. Hanging up is not a lookup.
+        delay_s = self.latency_ms / 1000 if ctx.lookup_delay_s is None else ctx.lookup_delay_s
+        if delay_s > 0 and name != "end_call":
+            await asyncio.sleep(delay_s)
         try:
             data = spec.handler(ctx, clean)
             ok = True

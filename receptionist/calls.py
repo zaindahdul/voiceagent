@@ -33,6 +33,7 @@ class ClientChannel:
         self._lock = asyncio.Lock()
         self._send_timeout = send_timeout
         self.closed = False
+        self.tap: Callable[[str, dict], None] | None = None  # a test run reads along (testbench.py)
 
     async def _deliver(self, sending: Callable[[], Awaitable[None]]) -> None:
         if self.closed:
@@ -46,6 +47,11 @@ class ClientChannel:
                 self.closed = True
 
     async def send(self, type: str, **fields: Any) -> None:
+        if self.tap is not None:
+            try:
+                self.tap(type, fields)
+            except Exception:  # watching a call must never break it
+                pass
         text = json.dumps({"type": type, **fields}, ensure_ascii=False)
         await self._deliver(lambda: self._ws.send_text(text))
 
@@ -182,6 +188,7 @@ class AppState:
 
 class CallSession:
     engine = ""
+    bench: Any = None  # the test run this call belongs to, if any (testbench.py)
 
     def __init__(self, app: AppState, channel: ClientChannel, caller_phone: str | None = None) -> None:
         self.app = app
