@@ -102,8 +102,11 @@ prompts structure, test page and tests stay as they are.
 
 - **GPT-Live:** the voice model answers conversational turns itself, and practice
   facts live in its prompt so common questions never wait on a lookup. Lookups go to
-  `gpt-6-luna` at low reasoning effort, with tool calls executed in-process and
-  several allowed per backend response to save round trips.
+  `gpt-6-luna` at low reasoning effort, with tool calls executed in-process. A lookup
+  costs one backend reply per step, about a second each, so the backend is told to
+  verify the caller and search for times in the same step (three replies became two).
+  Lower reasoning effort bought nothing; `LIVE_BACKEND_TIER=priority` bought about a
+  quarter (`evals/backend_latency.py` measures both).
 - **Cascade:** three models in a row is slow if each waits for the last, so they
   overlap. ElevenLabs Scribe v3 Live reports "probably finished" before "finished";
   on the first, a reply is generated all the way to audio and held, and on the
@@ -172,7 +175,7 @@ This is the part GPT-Live gives you for free and a cascade has to earn.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                               # 116 tests, no keys or network needed
+pytest                               # 122 tests, no keys or network needed
 ```
 
 The turn-taking tests (`tests/test_cascade.py`) drive the engine with fake
@@ -199,6 +202,8 @@ None of this is needed to run it or talk to it.
   through ElevenLabs, audio streams both ways in real time, and every frame is
   timestamped. It reports what was heard, the time from the end of the caller's
   speech to the first sound of the reply, talk-over, and end-of-turn detection.
+- **Lookup speed.** `python evals/backend_latency.py` replays typical record
+  lookups against the backend model at different settings and times every reply.
 - **What the voice is heard to say.** `python evals/tts_normalization.py` speaks
   written numbers, dates and addresses as written and after `normalize()`, and checks
   what GPT-Live and ElevenLabs Scribe each hear.

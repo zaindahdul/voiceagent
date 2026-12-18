@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -42,6 +44,33 @@ from .brain import BrainError, run_tool_loop
 _NEW_BUBBLE_GAP_MS = 1800  # silence after which a speaker's captions start a new bubble
 _COMMENTARY_LIMIT = 1600  # characters; appended context is capped at 500 tokens
 _DONE_EVENTS = {"response.completed", "response.incomplete", "response.failed", "response.cancelled"}
+# Hanging up is the voice model's call (it delegates to the backend, which runs end_call), and
+# on real calls it sometimes signs off and then never asks. Once both sides have said goodbye
+# and the line has been quiet this long, the server ends the call itself.
+_GOODBYE_GRACE_S = 3.0
+_GOODBYE_MEMORY_S = 30.0  # her own sign-off counts for this long while the caller is still saying theirs
+_KIND_WORDS = {"good", "great", "nice", "lovely", "wonderful", "safe"}
+_DAY_WORDS = {"day", "one", "afternoon", "evening", "night", "weekend", "morning", "week"}
+
+
+def is_sign_off(text: str) -> bool:
+    """Does this utterance end as a goodbye? ("Thanks, bye." yes; "I'll take care of that now" no.)"""
+    if text.rstrip().endswith("?"):
+        return False
+    tokens = re.findall(r"[a-z']+", text.lower().replace("\u2019", "'"))
+    tail = tokens[-8:]
+    if any(word in ("bye", "goodbye", "byebye") for word in tail[-3:]):
+        return True
+    for i, word in enumerate(tail):
+        after = tail[i + 1 :]
+        if word == "take" and after[:1] == ["care"] and after[1:2] != ["of"] and len(after) <= 4:
+            return True  # "Take care." / "Take care, Elena."  (not "take care of ...")
+        if word == "see" and after[:1] in (["you"], ["ya"]) and len(after) <= 4:
+            return True  # "See you tomorrow."
+        wished = after[:1] == ["a"] and after[1:2] and after[1] in _KIND_WORDS and any(w in _DAY_WORDS for w in tail[-2:])
+        if word == "have" and wished and tail[max(0, i - 1) : i] not in (["i"], ["we"], ["they"]):
+            return True  # "Have a great day."  (not "I have a good day free on Thursday")
+    return False
 
 
 def _now() -> float:
@@ -101,6 +130,11 @@ class LiveCall(CallSession):
         self._closing = False
         self._close_reason = ""
         self._recovered = False
+        # Goodbyes heard, in case the voice model never asks to hang up
+        self._caller_signed_off = False
+        self._agent_signed_off_at = 0.0
+        self._last_words_at = 0.0
+        self._goodbye_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------
     # Session start
@@ -125,6 +159,11 @@ class LiveCall(CallSession):
             }
             if s.live_backend_effort:
                 responses["reasoning"] = {"effort": s.live_backend_effort}
+            # Optional: LIVE_BACKEND_TIER=priority made each backend reply about a quarter faster in
+            # evals/backend_latency.py, at that tier's higher price. Unset, the account default is used.
+            tier = os.environ.get("LIVE_BACKEND_TIER", "").strip()
+            if tier:
+                responses["service_tier"] = tier
             delegation: dict[str, Any] = {"type": "responses", "responses": responses}
         else:
             delegation = {"type": "client"}
@@ -337,6 +376,37 @@ class LiveCall(CallSession):
             self.nudges.caller_spoke()
             if asks_for_time(self._lines[bubble["index"]][1]):
                 self.nudges.caller_asked_for_time()
+        self._watch_for_goodbyes(role, self._lines[bubble["index"]][1])
+
+    # -- goodbyes ------------------------------------------------------------------
+    def _watch_for_goodbyes(self, role: str, said: str) -> None:
+        """Track sign-offs from the transcript; arm the fallback hang-up once both sides have said one."""
+        self._last_words_at = _now()
+        if role == "user":
+            self._caller_signed_off = is_sign_off(said)  # more words after "bye" take it back
+        elif is_sign_off(said):
+            self._agent_signed_off_at = _now()
+        both = self._caller_signed_off and _now() - self._agent_signed_off_at < _GOODBYE_MEMORY_S
+        if both and self._goodbye_task is None and not self._closing:
+            self._goodbye_task = self._spawn(self._hang_up_after_goodbyes())
+
+    async def _hang_up_after_goodbyes(self) -> None:
+        try:
+            deadline = _now() + 20.0  # never wait on activity reports forever
+            while _now() < deadline:
+                quiet_for = _now() - self._last_words_at
+                if quiet_for < _GOODBYE_GRACE_S:
+                    await asyncio.sleep(_GOODBYE_GRACE_S - quiet_for)
+                elif self._work or self.agent_speaking or self.user_speaking:
+                    await asyncio.sleep(0.2)  # a lookup (perhaps end_call itself) or someone still talking
+                else:
+                    break
+            still_goodbye = self._caller_signed_off and _now() - self._agent_signed_off_at < _GOODBYE_MEMORY_S
+            if still_goodbye and not self._closing and not self.ctx.end_call_requested:
+                await self.note("Both sides said goodbye and the voice model did not ask to hang up; ending the call.")
+                await self._close("call ended after goodbyes")
+        finally:
+            self._goodbye_task = None
 
     # -- delegation ----------------------------------------------------------------
     async def _on_delegation(self, event: dict) -> None:
