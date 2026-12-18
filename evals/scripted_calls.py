@@ -589,7 +589,8 @@ async def main() -> int:
     brain = ClaudeBrain(settings)
     voices = {"male": Voice(LOCAL_CALLER_VOICE), "female": Voice(LOCAL_AGENT_VOICE)}
 
-    env = {**os.environ, "PORT": str(PORT), "LOG_DIR": str(LOGS / "calls")}
+    # The page offers GPT-Live alone unless told otherwise, so ask for the engine being called.
+    env = {**os.environ, "PORT": str(PORT), "LOG_DIR": str(LOGS / "calls"), "ENGINES": args.engine}
     if args.mock:
         env["MOCK"] = "1"
     server = subprocess.Popen([sys.executable, "-m", "receptionist", "--no-browser", "--port", str(PORT)], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
