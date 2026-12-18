@@ -93,8 +93,11 @@ def main() -> int:
 
             page.wait_for_function("[...document.querySelectorAll('.bubble.agent .text')].some(n => n.textContent.includes('Thanks for calling'))", timeout=10000)
             print("greeting captioned")
-            # The greeting must actually play to the end (the player reports it drained).
-            page.wait_for_function("document.querySelector('#floor').dataset.state === 'listening'", timeout=15000)
+            # The greeting must actually play, from its start to its end. (The engine gives up
+            # waiting for the page after about 8 seconds, so a plain wait for "listening" would pass
+            # even if the audio had been dropped.)
+            page.wait_for_function("document.querySelector('#floor').dataset.state === 'speaking'", timeout=3000)
+            page.wait_for_function("document.querySelector('#floor').dataset.state === 'listening'", timeout=7000)
             print("greeting played; floor is the caller's")
 
             page.fill("#say-input", "Hi, I'd like to book a cleaning.")

@@ -375,7 +375,12 @@ class Call {
       this.ws.addEventListener("open", resolve, { once: true });
       this.ws.addEventListener("error", () => reject(new Error("Could not reach the server.")), { once: true });
     });
-    this.ws.addEventListener("message", (event) => this.onMessage(event));
+    // One at a time, in order. Setting up playback after "ready" takes a moment, and audio
+    // that arrived meanwhile (the start of the greeting) used to be dropped.
+    let handled = Promise.resolve();
+    this.ws.addEventListener("message", (event) => {
+      handled = handled.then(() => this.onMessage(event)).catch((error) => log("A message from the server could not be handled: " + error.message, "error"));
+    });
     this.ws.addEventListener("close", () => this.stop("Disconnected"));
 
     const start = { type: "start", engine: this.engine, caller_phone: this.callerPhone || null, test: this.test.options };
