@@ -110,6 +110,11 @@ class Harness:
         return {"type": "response.output_item.done", "item": {"type": "function_call", "call_id": call_id, "name": name, "arguments": json.dumps(args)}}
 
 
+def _heard(text: str, at_ms: int, n: int) -> dict:
+    """The caller's words as the session transcribes them, placed on its clock."""
+    return {"type": "session.input_transcript.delta", "event_id": f"heard_{n}", "start_ms": at_ms, "end_ms": at_ms + 600, "delta": text}
+
+
 async def test_session_is_configured_for_voice_plus_delegated_backend(app, channel, browser, settings):
     async with Harness(app, channel, browser) as h:
         session = h.openai.created["session"]
@@ -295,6 +300,49 @@ async def test_lookups_the_backend_asks_for_together_run_side_by_side(app, chann
         assert outputs == ["c1", "c2"], "results go back in the order they were asked for"
 
 
+async def test_what_the_caller_adds_during_a_lookup_goes_to_the_backend_with_the_results(app, channel, browser):
+    """On a real call "could you make it an afternoon?", said mid-lookup, got the morning times already on their way."""
+    app.registry.latency_ms = 150
+    async with Harness(app, channel, browser) as h:
+        h.conn.push(_heard(" I'd like to book a cleaning", 7_000, 1))
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 8_000})
+        h.backend_event("d1", {"type": "response.created"}, "ev2")
+        h.backend_event("d1", h.function_call("c1", "find_open_slots", appointment_type="cleaning"), "ev3")
+        h.backend_event("d1", {"type": "response.completed"}, "ev4")
+        # While the lookup runs the caller speaks, and their words arrive a moment behind their voice.
+        await h.call.on_client_json({"type": "activity", "who": "user", "event": "speech_start"})
+        h.conn.push(_heard(" Oh, and also, could you make it", 12_000, 2))
+        await asyncio.sleep(0.3)
+        assert not h.conn.of("response.create"), "the results wait for the rest of what they are saying"
+        h.conn.push(_heard(" an afternoon", 13_000, 3))
+        await h.call.on_client_json({"type": "activity", "who": "user", "event": "speech_end"})
+        await h.until(lambda: h.conn.of("response.create"), timeout=4)
+        sent = [e for e in h.conn.sent if e["type"] in ("response.item.create", "response.create")]
+        assert [e["type"] for e in sent] == ["response.item.create", "response.item.create", "response.create"]
+        assert sent[0]["item"]["type"] == "function_call_output"
+        note = sent[1]["item"]
+        assert note["type"] == "message" and note["role"] == "user"
+        assert "could you make it an afternoon" in note["content"][0]["text"] and "I'd like to book" not in note["content"][0]["text"]
+
+
+async def test_a_lookup_nobody_spoke_during_goes_back_at_once_and_alone(app, channel, browser):
+    import time
+
+    async with Harness(app, channel, browser) as h:
+        # The caller's request ends just before the hand-off, and its last words arrive just after.
+        await h.call.on_client_json({"type": "activity", "who": "user", "event": "speech_start"})
+        await h.call.on_client_json({"type": "activity", "who": "user", "event": "speech_end"})
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 8_000})
+        h.conn.push(_heard(" a cleaning, please", 7_900, 1))
+        h.backend_event("d1", {"type": "response.created"}, "ev2")
+        h.backend_event("d1", h.function_call("c1", "find_open_slots", appointment_type="cleaning"), "ev3")
+        began = time.perf_counter()
+        h.backend_event("d1", {"type": "response.completed"}, "ev4")
+        await h.until(lambda: h.conn.of("response.create"))
+        assert time.perf_counter() - began < 0.3, "an ordinary lookup is not held back"
+        assert [e["item"]["type"] for e in h.conn.of("response.item.create")] == ["function_call_output"]
+
+
 async def test_a_long_delegation_is_checked_in_on_twice_and_then_called_off(app, channel, browser, settings):
     from receptionist.lookups import CHECK_INS_FIRST, CHECK_INS_SECOND
 
@@ -424,6 +472,20 @@ async def test_when_the_model_does_ask_to_hang_up_the_fallback_stays_out_of_the_
         await h.until(lambda: h.call.ended.is_set(), timeout=8)
         assert h.call.end_reason == "agent ended the call"
         assert not any("did not ask to hang up" in m.get("message", "") for m in browser.of("event"))
+
+
+async def test_no_check_in_once_both_sides_have_said_goodbye(app, channel, browser, settings, monkeypatch):
+    """Hanging up is a delegated task too, and a slow one must not be covered with "still looking"."""
+    from receptionist.engines import live
+
+    monkeypatch.setattr(live, "_GOODBYE_GRACE_S", 5.0)  # keep the fallback hang-up out of this
+    settings.lookup_checkin_after_s, settings.lookup_max_silence_s, settings.lookup_timeout_s = 0.1, 0.8, 1.0
+    async with Harness(app, channel, browser) as h:
+        h.conn.push(_said("user", " No, that's everything. Thanks, bye.", 60_000, 1))
+        h.conn.push(_said("agent", " You're welcome. Take care.", 62_000, 2))
+        h.conn.push({"type": "session.delegation.created", "event_id": "d1", "offset_ms": 62_500, "delegation": {"id": "item_bye", "type": "delegation", "target": "responses"}})
+        await asyncio.sleep(1.5)  # long enough for a check-in, and for the time limit
+        assert not h.conn.of("session.instructions.append"), "neither a check-in nor an offer to call back"
 
 
 async def test_the_backend_service_tier_is_opt_in(app, channel, browser, monkeypatch):

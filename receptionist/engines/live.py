@@ -35,6 +35,7 @@ from ..prompts import (
     LIVE_GIVE_UP_INSTRUCTION,
     backend_instructions,
     backend_system_blocks,
+    caller_added_note,
     live_check_in_instruction,
     live_greeting_item,
     live_instructions,
@@ -53,6 +54,16 @@ _SPEAK_LAG_S = 1.6
 _ANSWER_GRACE_S = 4.0
 # A check-in handed over this close to the result may have landed on top of it.
 _COLLISION_S = 3.0
+# The caller can speak while a delegated task runs. Words that begin this long after the task
+# was handed off are an addition to the request, not the tail of it.
+_ADDED_AFTER_MS = 300
+# Their transcript trails their voice by a second or more. So when they have spoken during a
+# task, its tool results wait until they have been quiet this long (and no new word has come
+# for this long) before going back to the backend with what they said, but never longer than
+# the last of these.
+_ADDED_SETTLE_S = 1.6
+_ADDED_QUIET_S = 0.8
+_ADDED_WAIT_S = 3.5
 _DONE_EVENTS = {"response.completed", "response.incomplete", "response.failed", "response.cancelled"}
 # Hanging up is the voice model's call (it delegates to the backend, which runs end_call), and
 # on real calls it sometimes signs off and then never asks. Once both sides have said goodbye
@@ -100,6 +111,8 @@ class _BackendTurn:
     said_at: float = 0.0  # when the voice was last handed a check-in, and which
     said: str = ""
     gave_up: bool = False  # the voice has been told to stop waiting
+    offset_ms: float = float("inf")  # where on the session's clock the task was handed off (unknown: nothing counts as later)
+    added: str = ""  # what the caller has said since then, not yet passed to the backend
 
 
 class LiveCall(CallSession):
@@ -134,6 +147,9 @@ class LiveCall(CallSession):
         self._agent_quiet.set()
         self._agent_spoke = asyncio.Event()
         self._quiet_since = _now()  # when the agent last stopped speaking
+        self._user_started_at = 0.0  # when the caller last started and stopped speaking, and
+        self._user_stopped_at = 0.0  # when their words last arrived as a transcript
+        self._user_words_at = 0.0
         self._agent_chars = 0  # how much the agent has been transcribed saying
         self.check_ins = CheckIns()
         # Captions
@@ -394,6 +410,10 @@ class LiveCall(CallSession):
         self.log.write("transcript", role=role, delta=delta, start_ms=start_ms, end_ms=end_ms)
         await self.emit("caption", role=role, id=bubble["id"], text=delta, mode="append")
         if role == "user":
+            self._user_words_at = _now()
+            for turn in self._turns.values():
+                if start_ms > turn.offset_ms + _ADDED_AFTER_MS:
+                    turn.added += delta  # said after that task was handed off: the backend has not heard it
             self.nudges.caller_spoke()
             if asks_for_time(self._lines[bubble["index"]][1]):
                 self.nudges.caller_asked_for_time()
@@ -407,9 +427,12 @@ class LiveCall(CallSession):
             self._caller_signed_off = is_sign_off(said)  # more words after "bye" take it back
         elif is_sign_off(said):
             self._agent_signed_off_at = _now()
-        both = self._caller_signed_off and _now() - self._agent_signed_off_at < _GOODBYE_MEMORY_S
-        if both and self._goodbye_task is None and not self._closing:
+        if self._goodbyes_said() and self._goodbye_task is None and not self._closing:
             self._goodbye_task = self._spawn(self._hang_up_after_goodbyes())
+
+    def _goodbyes_said(self) -> bool:
+        """Have both sides signed off?"""
+        return self._caller_signed_off and _now() - self._agent_signed_off_at < _GOODBYE_MEMORY_S
 
     async def _hang_up_after_goodbyes(self) -> None:
         try:
@@ -422,8 +445,7 @@ class LiveCall(CallSession):
                     await asyncio.sleep(0.2)  # a lookup (perhaps end_call itself) or someone still talking
                 else:
                     break
-            still_goodbye = self._caller_signed_off and _now() - self._agent_signed_off_at < _GOODBYE_MEMORY_S
-            if still_goodbye and not self._closing and not self.ctx.end_call_requested:
+            if self._goodbyes_said() and not self._closing and not self.ctx.end_call_requested:
                 await self.note("Both sides said goodbye and the voice model did not ask to hang up; ending the call.")
                 await self._close("call ended after goodbyes")
         finally:
@@ -433,7 +455,8 @@ class LiveCall(CallSession):
     async def _on_delegation(self, event: dict) -> None:
         delegation = event.get("delegation") or {}
         delegation_id, target = delegation.get("id") or "", delegation.get("target") or ""
-        self._turns[delegation_id] = _BackendTurn()
+        offset = event.get("offset_ms")
+        self._turns[delegation_id] = _BackendTurn(offset_ms=float(offset) if isinstance(offset, (int, float)) else float("inf"))
         self._work += 1
         self.nudges.disarm()
         self.log.write("delegation", id=delegation_id, target=target, offset_ms=event.get("offset_ms"))
@@ -504,6 +527,10 @@ class LiveCall(CallSession):
         spoken = 0
         while self._turns.get(delegation_id) is turn and not self._closing and not turn.gave_up:
             await asyncio.sleep(0.1)
+            if self._goodbyes_said():
+                # The call is over bar the hanging up, which is what this task is. On a real call
+                # she said "Take care", then "Still pulling that up for you" twice while it ran.
+                continue
             now = _now()
             age = now - turn.started
             # The tool results are back with the backend, which is writing its answer.
@@ -564,8 +591,11 @@ class LiveCall(CallSession):
         batch = [(str(item.get("name") or ""), self.app.registry.parse_arguments(item.get("arguments"))) for item in calls]
         if turn is not None:
             turn.tools_running += 1
+        added = ""
         try:
             outcomes = await self.app.registry.call_batch(batch, self.ctx, runner=self.run_tool)
+            if turn is not None and not self.ctx.end_call_requested and not any(outcome.source == "timeout" for outcome in outcomes):
+                added = await self._what_the_caller_added(turn)
         finally:
             if turn is not None:
                 turn.tools_running -= 1
@@ -580,11 +610,42 @@ class LiveCall(CallSession):
                     "item": {"type": "function_call_output", "call_id": item["call_id"], "output": outcome.to_json()},
                 }
             )
+        if added:
+            # The backend only knows what was said up to the hand-off. Tell it the rest with the
+            # results, so its next step (a narrower search, say) takes it into account.
+            self.log.write("caller_added", text=added)
+            await self._send(
+                {
+                    "type": "response.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": caller_added_note(added)}]},
+                }
+            )
         await self._send({"type": "response.create"})
         if turn is not None:
             turn.handed_back_at = _now()
         if self.ctx.end_call_requested and not self._closing:
             self._spawn(self._hang_up_after_farewell("agent ended the call"))
+
+    async def _what_the_caller_added(self, turn: _BackendTurn) -> str:
+        """What the caller has said since this task was handed off, once they have finished saying it.
+
+        GPT-Live answers a caller who speaks during a lookup, but the backend doing the
+        lookup never hears them: on a real call "could you make it an afternoon?" was met
+        with the two morning times already on their way. Nothing is waited for unless they
+        did speak during the task; if they have only just spoken, this waits briefly for
+        their transcript, which trails their voice.
+        """
+        deadline = _now() + _ADDED_WAIT_S
+        while _now() < deadline and not self._closing:
+            now = _now()
+            if not turn.added and self._user_started_at <= turn.started:
+                break  # they have said nothing since the hand-off
+            settling = self.user_speaking or now - self._user_stopped_at < _ADDED_SETTLE_S or now - self._user_words_at < _ADDED_QUIET_S
+            if not settling:
+                break
+            await asyncio.sleep(0.05)
+        added, turn.added = " ".join(turn.added.split()), ""
+        return added[:400]
 
     # -- Claude as the delegate (client delegation) ---------------------------------
     def _backend_system(self) -> list[dict]:
@@ -644,7 +705,10 @@ class LiveCall(CallSession):
             if who == "user":
                 self.user_speaking = event == "speech_start"
                 if self.user_speaking:
+                    self._user_started_at = _now()
                     self.nudges.disarm()
+                else:
+                    self._user_stopped_at = _now()
             elif who == "agent":
                 self.agent_speaking = event == "audio_start"
                 if self.agent_speaking:

@@ -265,6 +265,13 @@ What changed, and which engine it applies to:
   are answered straight away, the model is told the lookup is still running, and its
   result is said as soon as it lands. Before, the call could not respond until the
   lookup finished, and the first question was dropped.
+- **...and what they say counts** (GPT-Live). The voice answers a caller who speaks
+  mid-lookup, but the backend doing the lookup only knows what was said up to the
+  hand-off: "could you make it an afternoon?" was met with the two morning times
+  already on their way. Words that begin after the hand-off now go to the backend
+  with the tool results, so its next step uses them. The results wait for the caller
+  to finish first (their transcript trails their voice by a second or so); a lookup
+  nobody spoke during is not held back.
 - **Stop waiting at 13 s.** Any call to the practice system is given up on at
   `LOOKUP_TIMEOUT_S` (13, so a lookup that takes 12 s still lands). The caller is
   told plainly and offered a text or a call back from the front desk, or another try,
@@ -376,7 +383,7 @@ Test runs are for a local server only: a shared deployment offers none of this.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                               # 242 tests, no keys or network needed
+pytest                               # 245 tests, no keys or network needed
 ```
 
 The turn-taking tests (`tests/test_cascade.py`) drive the engine with fake
