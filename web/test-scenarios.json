@@ -59,15 +59,15 @@
       "play": "James O'Brien, born December 25, 1958",
       "say": [
         "\"Hi, this is James O'Brien, born December twenty-fifth, nineteen fifty-eight. I'd like to book a cleaning.\"",
-        "As soon as she says she is checking and the line goes quiet: \"Oh, and also, could you make it a morning?\"",
+        "As soon as she says she is checking and the line goes quiet: \"Oh, and also, could you make it an afternoon?\"",
         "Take a time she offers, then say goodbye."
       ],
       "pass": [
         "She lets you finish and does not talk over you.",
-        "The times she offers next are mornings, without you repeating the original request.",
+        "The times she offers next are afternoons, without you repeating the original request.",
         "She answers once, not once for the old request and again for the new one."
       ],
-      "page": "Your interruption starts a new turn. Its Response is how long she took to pick the conversation back up."
+      "page": "Your interruption starts a new turn. Its Response is how long she took to pick the conversation back up. The soonest openings are usually mornings, so afternoons mean she took the change on board; asking for a morning would pass either way."
     },
     {
       "id": "change-mind-mid-lookup",

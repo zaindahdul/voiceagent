@@ -80,16 +80,16 @@ Test run: `talk-during-lookup`. Lookup delay: 6 s. Play: James O'Brien, born Dec
 Say:
 
 1. "Hi, this is James O'Brien, born December twenty-fifth, nineteen fifty-eight. I'd like to book a cleaning."
-2. As soon as she says she is checking and the line goes quiet: "Oh, and also, could you make it a morning?"
+2. As soon as she says she is checking and the line goes quiet: "Oh, and also, could you make it an afternoon?"
 3. Take a time she offers, then say goodbye.
 
 Pass sounds like:
 
 - She lets you finish and does not talk over you.
-- The times she offers next are mornings, without you repeating the original request.
+- The times she offers next are afternoons, without you repeating the original request.
 - She answers once, not once for the old request and again for the new one.
 
-On the page: Your interruption starts a new turn. Its Response is how long she took to pick the conversation back up.
+On the page: Your interruption starts a new turn. Its Response is how long she took to pick the conversation back up. The soonest openings are usually mornings, so afternoons mean she took the change on board; asking for a morning would pass either way.
 
 ## 5. Changing your mind mid-lookup
 

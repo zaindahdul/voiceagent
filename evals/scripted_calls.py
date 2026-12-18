@@ -181,11 +181,10 @@ Your script, in order:
 {script}
 
 How to follow it:
-- Say a quoted line word for word, when its condition is met. A step with no quoted words is an instruction to you.
-- If she asks for something the script does not cover (to spell a name, a phone number, a preference), answer briefly in character, then carry on with the script.
+- A quoted line is said word for word, and only once the condition written before it has happened. Never accept a time she has not offered, and never say goodbye before she has told you the thing you called about is done. A step with no quoted words is an instruction to you.
 - Her latest words end with a note in square brackets from the phone: either she has stopped and is waiting for you, or she is still looking something up.
-- If she is waiting for you, speak: the next script line if its condition is met, and if it is not, a short natural answer that moves the call toward that step. A script step that tells you to stay silent while she looks something up no longer applies once she is waiting for you.
 - If she is still looking something up, reply with exactly WAIT and nothing else.
+- If she is waiting for you: say the next script line if its condition has happened. If it has not, and she asked you something (to spell a name, a phone number, which days suit you), answer briefly in character and carry on. If she asked nothing and only acknowledged you ("mm-hm", "okay"), reply with exactly WAIT. A step that tells you to stay silent while she looks something up no longer applies once she is waiting for you.
 - A step marked [timed] is spoken for you by the phone at the right moment. Never say it yourself. If it is the next step, reply WAIT.
 - When the script is finished and she has answered your last line, reply with exactly DONE and nothing else. If the script ends with a goodbye, say the goodbye first."""
 
@@ -196,8 +195,9 @@ def quoted(step: str) -> str:
     return found.group(1) if found else step
 
 
-def brief(scenario: dict, all_scenarios: list[dict], patients: list[dict]) -> str:
-    """The scenario's script as the caller's persona."""
+def brief(scenario: dict, all_scenarios: list[dict], schedule: dict) -> str:
+    """The scenario's script as the caller's persona, with what a tester would read off the page's Schedule."""
+    patients = schedule["patients"]
     timed = CUES.get(scenario["id"], (None, ""))[0]
     steps: list[str] = []
     for index, step in enumerate(scenario.get("say") or []):
@@ -211,6 +211,9 @@ def brief(scenario: dict, all_scenarios: list[dict], patients: list[dict]) -> st
     details = ""
     if record:
         details = f"On file for you: date of birth {record['date_of_birth']}, phone {record['phone']}, insurance {record.get('insurance') or 'none'}.\n"
+        booked = [a for a in schedule.get("appointments") or [] if a.get("patient_id") == record["patient_id"] and a.get("status") != "cancelled"]
+        if booked:
+            details += "Your appointments as the practice's schedule shows them: " + "; ".join(f"{a['description']} with {a['provider']}, {a['when']}" for a in booked) + ".\n"
     else:
         details = "You are not a patient there. If asked, you are Alex Morgan, phone 628 555 0144.\n"
     return PERSONA.format(play=play, details=details, script=script)
@@ -365,7 +368,7 @@ async def place_call(browser: Any, engine: str, scenario: dict, all_scenarios: l
         await page.click(f".engine[data-engine='{engine}']")
         await page.select_option("#test-scenario", sid)
         config = await page.evaluate("fetch('/api/config').then(r => r.json())")
-        persona = brief(scenario, all_scenarios, config["ehr"]["patients"])
+        persona = brief(scenario, all_scenarios, config["ehr"])
         voice = voices["female" if any(name in (scenario.get("play") or "").lower() for name in FEMALE) else "male"]
         cue_step, cue_kind = CUES.get(sid, (None, ""))
         cue_text = quoted(scenario["say"][cue_step]) if cue_step is not None else ""
