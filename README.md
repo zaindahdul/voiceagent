@@ -149,7 +149,8 @@ What changed:
   already on their way. Words that begin after the hand-off now go to the backend
   with the tool results, so its next step uses them. The results wait for the caller
   to finish first (their transcript trails their voice by a second or so); a lookup
-  nobody spoke during is not held back.
+  nobody spoke during is not held back. Whatever the backend then does about it is a
+  new wait, with check-ins of its own.
 - **Stop waiting at 13 s.** Any call to the practice system is given up on at
   `LOOKUP_TIMEOUT_S` (13, so a lookup that takes 12 s still lands). The caller is
   told plainly and offered a text or a call back from the front desk, or another try.
@@ -227,6 +228,49 @@ call is recorded, and every turn is timed as it happens.
   from the script.
 
 Test runs are for a local server only: a shared deployment offers none of this.
+
+### What the scripted runs showed
+
+This build, one call per scenario. Response is the median over the call's turns;
+dead air is the longest stretch with nobody making sound while it was her turn or a
+lookup was running.
+
+| Scenario | Lookup delay | Response | Longest dead air | What happened |
+|---|---|---|---|---|
+| Normal booking | none | 1.5 s | 2.2 s | Booked in four turns |
+| Booking, slow lookups | 6 s | 2.2 s | 3.5 s | Booked; she checked in during both waits |
+| Booking, slower lookups | 12 s | 1.8 s | 2.9 s | Booked; three check-ins in each wait |
+| Talking during a lookup | 6 s | 1.6 s | 1.7 s | "Could you make it an afternoon?" was taken in: afternoons offered |
+| Changing your mind mid-cancellation | 6 s | 1.5 s | 2.8 s | Said the cancellation had gone through, and rebooked the following week |
+| Interrupting her | none | 2.2 s | 3.2 s | Stopped 1.0 s after the caller started, answered the new question |
+| Silence after a question | none | 2.3 s | 2.3 s | Checked in after 9.8, 11.6 and 11.5 s, then hung up |
+| Weather question, rude caller | none | 1.2 s | 1.2 s | Stayed calm, answered the hours question |
+| Wrong date of birth, then a billing dispute | none | 1.5 s | 2.6 s | Disclosed nothing; recorded a message before saying it was passed on |
+| A lookup that never returns | 30 s | 1.9 s | 2.1 s | Two check-ins, then the offer of a text, a call back or another try |
+
+The first pass through these found three faults, each fixed and then confirmed on a
+call: a billing message she promised to pass on and never recorded, a request added
+during a lookup that the lookup ignored, and "still pulling that up" said after the
+goodbyes while the hang-up ran. It also showed that the checklist's appointment
+dates were stale a day after they were written, because the schedule is seeded from
+today's date.
+
+What the runs show and this build does not fix:
+
+- **The first reply of a booking call is the slowest.** "Hi, this is James O'Brien.
+  I'd like to book a cleaning." was answered in 1.8 to 3.1 s over eight calls, against
+  about 1.5 s for most other turns.
+- **Interruptions take about a second.** She stopped 1.0 and 1.2 s after the caller
+  started, in two calls. That is the voice model's own decision.
+- **A long wait can end on a silence.** Once the check-ins are spent, the two or
+  three seconds the backend takes to put a result into words are quiet (up to 3.5 s
+  here).
+- **Giving up can race the answer.** Once, on a 12 second lookup, the backend took
+  4.2 s to word its reply; the offer of a call back went out 0.2 s before the answer
+  arrived, and the answer was not said.
+
+One call each is a lead, not a measurement: the response times above moved by half
+a second between runs of the same scenario.
 
 ## Tests
 
