@@ -3,9 +3,9 @@
 Printed from `web/test-scenarios.json` by `python evals/manual_summary.py --checklist`. Edit the scenarios there.
 
 1. Start the server: `python -m receptionist`. The page opens in your browser.
-2. Pick an engine, then pick a scenario under **Test run**. The lookup delay sets itself, and the script appears on the right.
+2. Pick a scenario under **Test run**. The lookup delay sets itself, and the script appears on the right.
 3. Press **Start call**, follow the script, and hang up (or let her). Headphones give cleaner numbers.
-4. Run each scenario once on GPT-Live and once on Cascade, then: `python evals/manual_summary.py`.
+4. Run each scenario once, then: `python evals/manual_summary.py`.
 
 Each run is recorded (left channel you, right channel her), starts from the same schedule, and is saved in
 `logs/tests/<call id>_<engine>_delay-<n>s_<scenario>/` with its timings and transcript.
@@ -13,7 +13,7 @@ The schedule is built from today's date, so the patients' appointments fall on d
 to the next: read them off the Schedule on the page, not from here.
 
 Response time runs from the end of your last sound to the start of hers. Both are read off the audio in the
-browser by the same detector on every engine: the end of the last 10 ms microphone frame that was loud
+browser by one detector: the end of the last 10 ms microphone frame that was loud
 (12 dB over the room's noise floor), and the first of two loud frames in her audio on its way to the speakers.
 A silence is nobody making sound; any over 2 seconds is listed on the page.
 
@@ -122,7 +122,6 @@ Pass sounds like:
 
 - She stops within about half a second of you starting to speak.
 - She answers the new question (3 PM on Fridays) and does not go back to finish the old answer.
-- On the Cascade engine the conversation marks where she was cut off.
 
 On the page: The turn you interrupted with shows Stopped in: how long she kept talking after you started. Headphones give the cleanest number.
 

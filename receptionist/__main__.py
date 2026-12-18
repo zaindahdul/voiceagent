@@ -102,17 +102,20 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _announce(settings, url: str) -> None:
-    status = settings.engine_status()
+    # Only what the page offers (ENGINES in config.py), so a key for something else is not asked for.
+    status = {engine: state for engine, state in settings.engine_status().items() if engine in settings.offered_engines}
     lines = [f"AI receptionist test bench:  {url}", ""]
-    for engine, state in status.items():
-        mark = "ready" if state["ready"] else "needs " + ", ".join(state["missing"])
-        lines.append(f"  {ENGINE_NAMES.get(engine, engine):<19}{mark}")
-    lines.append("")
     if settings.mock:
         lines.append("Mock mode: providers are simulated (beeps instead of a voice).")
-    elif not any(state["ready"] for state in status.values()):
-        lines.append("No engine can place a call yet: the keys in .env are blank.")
-        lines.append("Add at least one and restart, or try the page with no keys:  python -m receptionist --mock")
+    else:
+        for engine, state in status.items():
+            mark = "ready" if state["ready"] else "needs " + ", ".join(state["missing"])
+            lines.append(f"  {ENGINE_NAMES.get(engine, engine):<19}{mark}")
+        if not any(state["ready"] for state in status.values()):
+            lines.append("")
+            lines.append("No call can be placed yet: add what is missing to .env and restart,")
+            lines.append("or try the page with no keys:  python -m receptionist --mock")
+    lines.append("")
     lines.append("Press Ctrl+C to stop.")
     _say(*lines)
 

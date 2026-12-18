@@ -15,6 +15,8 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
+# Every engine in the repo. Which of them the page offers is `Settings.offered_engines`.
+ENGINE_IDS = ("live", "live-claude", "cascade")
 # A hosted server holds paid API keys behind this code, so a guessable one is not accepted.
 MIN_ACCESS_CODE_LENGTH = 12
 
@@ -83,6 +85,11 @@ class Settings:
     # MOCK=1 swaps every paid provider for a local fake (beeps instead of a voice).
     # Used by the test-suite and for poking at the UI without keys.
     mock: bool = field(default_factory=lambda: _bool("MOCK", False))
+    # Which engines the page offers and the call socket accepts, comma-separated. Blank
+    # means GPT-Live alone. The other two ("live-claude", the same voice with Claude as
+    # its backend, and "cascade", speech-to-text -> Claude -> text-to-speech) are still in
+    # the repo and come back with ENGINES=live,live-claude,cascade.
+    engines: str = field(default_factory=lambda: _str("ENGINES"))
 
     # --- hosting (a shared link instead of localhost) -------------------
     hosted: bool = field(default_factory=_hosted)
@@ -219,6 +226,17 @@ class Settings:
     def keys_location(self) -> str:
         """Where a missing API key should be added, for messages shown on the page."""
         return "the host's environment variables" if self.hosted else ".env"
+
+    @property
+    def offered_engines(self) -> tuple[str, ...]:
+        """The engines a caller can pick, in the order the page shows them."""
+        asked = [part.strip().lower() for part in self.engines.split(",")]
+        chosen = tuple(engine for engine in ENGINE_IDS if engine in asked)
+        if chosen:
+            return chosen
+        # MOCK=1 can only run the cascade's stand-in providers: GPT-Live's audio goes
+        # straight from the browser to OpenAI, so there is nothing local to simulate.
+        return ("cascade",) if self.mock else ("live",)
 
     def engine_status(self) -> dict[str, dict]:
         """Which engines can run with the credentials present."""

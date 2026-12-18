@@ -47,7 +47,9 @@ function log(message, level) {
 }
 
 const ENGINE_NAMES = { live: "GPT-Live", "live-claude": "GPT-Live + Claude", cascade: "Cascade" };
-const engineName = (item) => ENGINE_NAMES[item.id] || item.label;
+// Mock mode runs stand-in providers, so the engine is named for what the caller gets.
+const nameOf = (id) => (config.mock && id === "cascade" ? "Simulated" : ENGINE_NAMES[id] || id);
+const engineName = (item) => (ENGINE_NAMES[item.id] ? nameOf(item.id) : item.label);
 
 // One line on what an engine is, or on what it still needs before it can place a call.
 function describeEngine(item) {
@@ -55,6 +57,7 @@ function describeEngine(item) {
     if (config.mock) return engineName(item) + " is not available in mock mode: its audio runs straight between the browser and OpenAI.";
     return engineName(item) + " needs " + item.missing.join(" and ") + " in " + config.keys_location + ".";
   }
+  if (config.mock) return "Stand-in providers: no keys needed, and beeps instead of a voice.";
   const details = {
     live: "OpenAI's full-duplex voice model. Lookups are delegated to " + config.models.live_backend + ".",
     "live-claude": "OpenAI's full-duplex voice model. Lookups are delegated to " + config.models.claude + ".",
@@ -109,13 +112,14 @@ function renderSetup(needed) {
   } else {
     how.append("Put a key in ", el("code", "", ".env"), " in the project folder, then stop the server and start it again.");
   }
-  box.replaceChildren(el("h2", "", "Add an API key to place a call"), el("p", "muted", "The page is running, but no engine has the keys it needs yet. One engine is enough."), list, how);
+  const why = config.engines.length > 1 ? "The page is running, but no engine has the keys it needs yet. One engine is enough." : "The page is running, but it cannot place a call without the key below.";
+  box.replaceChildren(el("h2", "", "Add an API key to place a call"), el("p", "muted", why), list, how);
   if (!config.hosted) {
     const mock = el("p", "muted");
     mock.append("No keys to hand? ", el("code", "", "python -m receptionist --mock"), " runs the whole page with simulated voices.");
     box.append(mock);
   }
-  $("transcript").querySelector(".empty").textContent = "Nothing to call yet. Once an engine is ready, start a call here and say hello.";
+  $("transcript").querySelector(".empty").textContent = "Nothing to call yet. Once the key is in place, start a call here and say hello.";
 }
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -614,7 +618,7 @@ class Call {
       .map(([role, name]) => role + ": " + name)
       .join("  \u00B7  ");
     $("say-form").hidden = !(config.mock && !this.live);
-    addToTranscript(el("div", "note", "Call started on " + (ENGINE_NAMES[this.engine] || this.engine)));
+    addToTranscript(el("div", "note", "Call started on " + nameOf(this.engine)));
     log("Call " + msg.call_id + " started on " + this.engine + ".");
   }
 

@@ -97,8 +97,7 @@
       ],
       "pass": [
         "She stops within about half a second of you starting to speak.",
-        "She answers the new question (3 PM on Fridays) and does not go back to finish the old answer.",
-        "On the Cascade engine the conversation marks where she was cut off."
+        "She answers the new question (3 PM on Fridays) and does not go back to finish the old answer."
       ],
       "page": "The turn you interrupted with shows Stopped in: how long she kept talking after you started. Headphones give the cleanest number."
     },

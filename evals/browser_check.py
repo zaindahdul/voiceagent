@@ -67,7 +67,7 @@ def main() -> int:
     microphone = LOGS / "microphone.wav"
     write_microphone(microphone)
 
-    env = {**os.environ, "MOCK": "1", "PORT": str(PORT), "NUDGE_FIRST_S": "60", "LOG_DIR": str(LOGS / "calls")}
+    env = {**os.environ, "MOCK": "1", "ENGINES": "cascade", "PORT": str(PORT), "NUDGE_FIRST_S": "60", "LOG_DIR": str(LOGS / "calls")}
     server = subprocess.Popen([sys.executable, "-m", "receptionist"], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     problems: list[str] = []
     try:

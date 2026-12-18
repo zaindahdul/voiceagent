@@ -20,13 +20,33 @@ def client(settings):
 
 def test_config_reports_what_can_run(client, settings):
     body = client.get("/api/config").json()
-    assert [e["id"] for e in body["engines"]] == ["live", "live-claude", "cascade"]
-    ready = {e["id"]: e["ready"] for e in body["engines"]}
-    assert ready == {"live": False, "live-claude": False, "cascade": True} and body["mock"] is True
+    # Mock mode offers the one engine that has stand-in providers.
+    assert [(e["id"], e["ready"]) for e in body["engines"]] == [("cascade", True)] and body["mock"] is True
     assert len(body["ehr"]["patients"]) == 8 and body["ehr"]["appointments"]
+    # With real providers the page offers GPT-Live alone, and says which key it is missing.
     settings.mock = False
-    missing = {e["id"]: e["missing"] for e in client.get("/api/config").json()["engines"]}
-    assert "OPENAI_API_KEY" in missing["live"] and "ELEVENLABS_API_KEY" in missing["cascade"]
+    engines = client.get("/api/config").json()["engines"]
+    assert [e["id"] for e in engines] == ["live"] and engines[0]["missing"] == ["OPENAI_API_KEY"]
+
+
+def test_the_other_engines_are_only_on_offer_when_asked_for(client, settings):
+    settings.mock = False
+    with client.websocket_connect("/ws/call") as ws:
+        ws.send_text(json.dumps({"type": "start", "engine": "cascade"}))
+        assert "not offered here" in json.loads(ws.receive_text())["message"]
+    # ENGINES puts them back, in the page's own order, and ignores names it does not know.
+    settings.engines = "cascade, LIVE, nonsense"
+    engines = client.get("/api/config").json()["engines"]
+    assert [e["id"] for e in engines] == ["live", "cascade"]
+    assert "ELEVENLABS_API_KEY" in engines[1]["missing"]
+    with client.websocket_connect("/ws/call") as ws:
+        ws.send_text(json.dumps({"type": "start", "engine": "cascade"}))
+        message = json.loads(ws.receive_text())["message"]
+        assert "ANTHROPIC_API_KEY" in message and "ELEVENLABS_API_KEY" in message
+    # Asking for everything while in mock mode shows all three, as the page used to.
+    settings.mock, settings.engines = True, "live,live-claude,cascade"
+    ready = {e["id"]: e["ready"] for e in client.get("/api/config").json()["engines"]}
+    assert ready == {"live": False, "live-claude": False, "cascade": True}
 
 
 def test_schedule_can_be_reset_and_a_collision_armed(client):
@@ -63,9 +83,8 @@ def test_unknown_engine_and_missing_keys_are_explained(client, settings):
         assert "Unknown engine" in json.loads(ws.receive_text())["message"]
     settings.mock = False
     with client.websocket_connect("/ws/call") as ws:
-        ws.send_text(json.dumps({"type": "start", "engine": "cascade"}))
-        message = json.loads(ws.receive_text())["message"]
-        assert "ANTHROPIC_API_KEY" in message and "ELEVENLABS_API_KEY" in message
+        ws.send_text(json.dumps({"type": "start", "engine": "live"}))
+        assert "OPENAI_API_KEY" in json.loads(ws.receive_text())["message"]
 
 
 def test_other_websites_cannot_open_a_call(client):

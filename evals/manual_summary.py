@@ -6,7 +6,7 @@ prints one row per engine, scenario and lookup delay:
 
     python evals/manual_summary.py                    # every saved run
     python evals/manual_summary.py --last 20          # only the 20 most recent
-    python evals/manual_summary.py --engine cascade   # one engine
+    python evals/manual_summary.py --engine live      # one engine
     python evals/manual_summary.py --checklist        # print the scenario checklist (MANUAL_TESTS.md)
 
 Each run is worked out again from its saved timeline, so the numbers always follow the
@@ -136,9 +136,9 @@ def checklist() -> str:
         "Printed from `web/test-scenarios.json` by `python evals/manual_summary.py --checklist`. Edit the scenarios there.",
         "",
         "1. Start the server: `python -m receptionist`. The page opens in your browser.",
-        "2. Pick an engine, then pick a scenario under **Test run**. The lookup delay sets itself, and the script appears on the right.",
+        "2. Pick a scenario under **Test run**. The lookup delay sets itself, and the script appears on the right.",
         "3. Press **Start call**, follow the script, and hang up (or let her). Headphones give cleaner numbers.",
-        "4. Run each scenario once on GPT-Live and once on Cascade, then: `python evals/manual_summary.py`.",
+        "4. Run each scenario once, then: `python evals/manual_summary.py`.",
         "",
         "Each run is recorded (left channel you, right channel her), starts from the same schedule, and is saved in",
         "`logs/tests/<call id>_<engine>_delay-<n>s_<scenario>/` with its timings and transcript.",
@@ -146,7 +146,7 @@ def checklist() -> str:
         "to the next: read them off the Schedule on the page, not from here.",
         "",
         "Response time runs from the end of your last sound to the start of hers. Both are read off the audio in the",
-        "browser by the same detector on every engine: the end of the last 10 ms microphone frame that was loud",
+        "browser by one detector: the end of the last 10 ms microphone frame that was loud",
         "(12 dB over the room's noise floor), and the first of two loud frames in her audio on its way to the speakers.",
         f"A silence is nobody making sound; any over {SILENCE_FLAG_S:g} seconds is listed on the page.",
         "",

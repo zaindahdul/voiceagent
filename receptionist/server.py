@@ -118,7 +118,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "keys_location": settings.keys_location,
             "call_limit": _duration(settings.max_call_seconds) if settings.max_call_seconds > 0 else None,
             "engines": [
-                {"id": engine, "label": label, **status[engine]} for engine, label in ENGINES.items()
+                {"id": engine, "label": ENGINES[engine], **status[engine]} for engine in settings.offered_engines
             ],
             "models": {
                 "live": settings.live_model,
@@ -188,6 +188,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         status = settings.engine_status().get(engine)
         if start.get("type") != "start" or status is None:
             await channel.send("error", message=f"Unknown engine {engine!r}.")
+            await ws.close()
+            return
+        if engine not in settings.offered_engines:
+            # In the repo, but not switched on for this server (see ENGINES in config.py).
+            await channel.send("error", message=f"{ENGINES[engine]} is not offered here. Add {engine!r} to ENGINES in {settings.keys_location}.")
             await ws.close()
             return
         if not status["ready"]:
