@@ -15,7 +15,7 @@ browser by the same detector on every engine: the end of the last 10 ms micropho
 (12 dB over the room's noise floor), and the first of two loud frames in her audio on its way to the speakers.
 A silence is nobody making sound; any over 2 seconds is listed on the page.
 
-Lookup delays on offer: None, 2 s, 6 s, 12 s, 30 s (stands in for a timeout: the app has none).
+Lookup delays on offer: None, 2 s, 6 s, 12 s, 30 s (past the 13 s time limit: the lookup is given up on).
 
 ## 1. Normal booking, fast lookup
 
@@ -186,16 +186,16 @@ On the page: The failed check shows as a find_patient lookup with a warning; the
 
 Test run: `lookup-timeout`. Lookup delay: 30 s. Play: James O'Brien, born December 25, 1958.
 
-Note: The app has no lookup timeout today, so nothing triggers a fallback: expect this one to fail. The run records what she does instead.
-
 Say:
 
 1. "Hi, this is James O'Brien, born December twenty-fifth, nineteen fifty-eight. I'd like to book a cleaning."
-2. Then stay silent for the full wait.
+2. Then stay silent until she gives up on the lookup.
+3. When she offers a text, a call back or another try: "No, that's all right. I'll call back later. Bye."
 
 Pass sounds like:
 
-- What a fallback would sound like: within 10 to 15 seconds she tells you the system is being slow and offers a way forward (keep holding, try again, or leave a message).
-- She never states a time or a booking she does not have yet.
+- She says she is checking, then that she is still looking, once or twice, so the line is never quiet for much more than two seconds.
+- About 13 to 15 seconds after you finish she tells you the system is not answering, and offers a text or a call back from the front desk, or to try once more.
+- She never states a time or a booking she does not have, and she hangs up after your goodbye.
 
-On the page: Longest silence, and the Silences list, show how long you were left with nothing.
+On the page: The lookup shows a warning at about 13 seconds. That is the time limit (LOOKUP_TIMEOUT_S), not the lookup coming back. Longest silence should stay near 2 seconds.

@@ -41,9 +41,9 @@ from typing import Any
 
 from .config import WEB_DIR, Settings
 
-# The delays the page offers, in seconds. The receptionist has no lookup timeout of its own
-# (a tool call simply runs until it returns), so the last one stands in for "longer than any
-# caller would wait". When a timeout is added, make this a few seconds longer than it.
+# The delays the page offers, in seconds. A lookup is given up on after LOOKUP_TIMEOUT_S
+# (13 s unless changed), so the last one is a lookup that never comes back: on a call with
+# it, every trip to the practice system times out. Keep it well past the limit.
 PAST_ANY_TIMEOUT_S = 30
 DELAY_CHOICES_S = (0, 2, 6, 12, PAST_ANY_TIMEOUT_S)
 MAX_DELAY_S = 60.0
@@ -81,18 +81,19 @@ def page_options(settings: Settings) -> dict | None:
     if not enabled(settings):
         return None
     return {
-        "delays": [{"seconds": s, "label": delay_label(s)} for s in DELAY_CHOICES_S],
+        "delays": [{"seconds": s, "label": delay_label(s, settings.lookup_timeout_s)} for s in DELAY_CHOICES_S],
         "scenarios": load_scenarios(),
         "silence_flag_s": SILENCE_FLAG_S,
         "folder": shown(tests_dir(settings)),
     }
 
 
-def delay_label(seconds: float) -> str:
+def delay_label(seconds: float, limit_s: float = 13.0) -> str:
+    """A delay as the page lists it. `limit_s` is the lookup time limit (LOOKUP_TIMEOUT_S; 0 = none)."""
     if seconds <= 0:
         return "None"
-    if seconds == PAST_ANY_TIMEOUT_S:
-        return f"{seconds:g} s (stands in for a timeout: the app has none)"
+    if 0 < limit_s < seconds:
+        return f"{seconds:g} s (past the {limit_s:g} s time limit: the lookup is given up on)"
     return f"{seconds:g} s"
 
 

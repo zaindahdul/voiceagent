@@ -341,8 +341,8 @@ The same one command, `python -m receptionist`. On the page, pick a scenario und
 call is recorded, and every turn is timed as it happens.
 
 - **Lookup delay** adds a fixed wait to every tool call on that call (none, 2, 6, 12
-  or 30 seconds), on either engine. The app has no lookup timeout of its own, so 30
-  seconds stands in for one.
+  or 30 seconds), on either engine. A lookup is given up on after 13 seconds
+  (`LOOKUP_TIMEOUT_S`), so 30 seconds is a lookup that never comes back.
 - **What is measured.** Response time runs from the end of the caller's last sound to
   the start of the receptionist's audio. Both are read off the audio in the browser by
   the same detector on every engine: the end of the last loud 10 ms microphone frame
