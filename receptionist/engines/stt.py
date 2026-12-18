@@ -1,14 +1,16 @@
 """Streaming speech-to-text: ElevenLabs Scribe over a WebSocket.
 
-Scribe v3 Live predicts end-of-turn from what is being said, not just from
-silence, and reports it at two confidence levels. The cascade engine uses both:
+Scribe v3 Live reports end-of-turn at two confidence levels as well as the words:
 
-* ``eager_end_of_turn``  - "probably done": start drafting a reply now
-* ``turn_resumed``       - "they kept talking": throw the draft away
-* ``committed_transcript`` - "done": release the reply if it was drafted from this text
+* ``eager_end_of_turn``  - "probably done"
+* ``turn_resumed``       - "they kept talking"
+* ``committed_transcript`` - "done": this segment's transcript is final
 
-That is what lets a pipeline of three models answer about as fast as a single
-speech-to-speech model, without cutting off a caller who pauses mid-phone-number.
+On recorded calls both signals follow silence closely: "probably done" came at most
+pauses in the middle of a turn, and "done" at nearly every pause over a second. So the
+cascade engine takes them as opinions and decides for itself from the words (`receptionist/turn.py`):
+"probably done" can start a draft, and "done" ends a turn only when there is no
+silence to measure. `TURN_DETECTION=transcriber` makes them the decision again.
 """
 
 from __future__ import annotations

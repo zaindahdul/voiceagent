@@ -126,15 +126,37 @@ class Settings:
     eleven_stt_model: str = field(default_factory=lambda: _str("ELEVENLABS_STT_MODEL", "scribe_v3_live"))
     eleven_host: str = field(default_factory=lambda: _str("ELEVENLABS_HOST", "api.elevenlabs.io"))
     stt_language: str = field(default_factory=lambda: _str("STT_LANGUAGE", "en"))
-    # Scribe v3 Live predicts end-of-turn from context. `eager` is the probability
-    # at which we start drafting a reply speculatively; `end_of_turn` is where the
-    # turn is committed and the drafted reply is released.
+    # Scribe v3 Live predicts end-of-turn from context. `eager` is the probability at
+    # which it reports "probably finished"; `end_of_turn` is where it closes its segment.
+    # With TURN_DETECTION=semantic these are second opinions (see "turn detection" below);
+    # with "transcriber" they are when a reply is drafted and when it is released.
     stt_eager_threshold: float = field(default_factory=lambda: _float("STT_EAGER_EOT_THRESHOLD", 0.6))
     stt_eot_threshold: float = field(default_factory=lambda: _float("STT_EOT_THRESHOLD", 0.9))
     # Silence fallback for turns the model does not predict.
     stt_vad_silence_secs: float = field(default_factory=lambda: _float("STT_VAD_SILENCE_SECS", 1.2))
     stt_chunk_ms: int = field(default_factory=lambda: _int("STT_CHUNK_MS", 80))
     speculative: bool = field(default_factory=lambda: _bool("SPECULATIVE_REPLIES", True))
+
+    # --- turn detection (cascade) ---------------------------------------
+    # "semantic": the caller's own words decide how long a silence must last before the
+    # reply is spoken (receptionist/turn.py). "transcriber": wait for the transcriber's
+    # end-of-turn, which in practice is its silence timer.
+    turn_detection: str = field(default_factory=lambda: _choice("TURN_DETECTION", "semantic", ("semantic", "transcriber")))
+    # Silence needed after a finished question, request or answer...
+    turn_complete_wait_ms: int = field(default_factory=lambda: _int("TURN_COMPLETE_WAIT_MS", 1000))
+    # ...after a finished sentence that gives nothing to act on yet ("Hi, Maya.")...
+    turn_unsure_wait_ms: int = field(default_factory=lambda: _int("TURN_UNSURE_WAIT_MS", 1500))
+    # ...and after a thought that is plainly unfinished ("I'd like to book a ...").
+    turn_incomplete_wait_ms: int = field(default_factory=lambda: _int("TURN_INCOMPLETE_WAIT_MS", 3000))
+    # The transcript runs a little behind the voice; a turn is not ended on words that
+    # changed more recently than this.
+    turn_settle_ms: int = field(default_factory=lambda: _int("TURN_SETTLE_MS", 300))
+    # A reply takes about this long to become audio, so drafting starts this far ahead of
+    # the moment the turn could end (at once, for the two shorter waits).
+    turn_draft_lead_ms: int = field(default_factory=lambda: _int("TURN_DRAFT_LEAD_MS", 1500))
+    # Speaking can start early; booking, moving or cancelling waits for this much silence,
+    # so "yes ... actually, wait" still arrives in time.
+    turn_action_wait_ms: int = field(default_factory=lambda: _int("TURN_ACTION_WAIT_MS", 1500))
 
     # --- interruption handling (cascade) --------------------------------
     # When the caller starts talking over the agent the browser pauses playback

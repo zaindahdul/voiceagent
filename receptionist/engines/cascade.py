@@ -1,19 +1,25 @@
 """Engine 2: speech-to-text -> Claude -> text-to-speech, with its own turn-taking.
 
 A cascade gives you any voice and any brain, but nothing manages the conversation
-for you. This module is that manager. Three ideas carry it:
+for you. This module is that manager. Four ideas carry it:
 
-1. **Draft early, release late.** When the transcriber thinks the caller is
-   *probably* done, a reply is generated all the way to audio but held back
-   (a "speculative run"). If the caller keeps talking it is discarded; if the
-   turn is confirmed it is released at once. Tools that change anything wait for
-   confirmation, so a discarded draft never books an appointment.
+1. **The words decide how long to wait.** A silence timer cannot tell "I'd like
+   to book a ..." from "I'd like to book a cleaning." The words can (`turn.py`),
+   so the silence that ends a turn is short after a finished thought and long
+   after an unfinished one. The transcriber's own end-of-turn is one more opinion,
+   not the decision.
 
-2. **Stop instantly, decide a moment later.** The browser pauses playback the
+2. **Draft early, release late.** The moment the caller's voice stops, a reply is
+   generated all the way to audio but held back (a "speculative run"). If the
+   caller keeps talking it is discarded; when the turn ends it is released at
+   once. Tools that change anything wait for the turn to end and for a longer
+   silence still, so a discarded draft never books an appointment.
+
+3. **Stop instantly, decide a moment later.** The browser pauses playback the
    instant the caller makes a sound. Real words confirm the interruption and the
    rest of the reply is thrown away; a cough or "mm-hmm" lets it resume.
 
-3. **Remember only what was heard.** After an interruption the history keeps just
+4. **Remember only what was heard.** After an interruption the history keeps just
    the words that were actually played, so the model never believes it said
    something the caller did not hear.
 
@@ -41,7 +47,18 @@ from ..prompts import (
     silence_note,
 )
 from ..normalize import normalize
-from ..text import SentenceChunker, SpokenTracker, asks_for_time, is_backchannel, looks_like_echo, norm_key, repeats_tail
+from ..text import (
+    SentenceChunker,
+    SpokenTracker,
+    asks_for_time,
+    is_backchannel,
+    looks_like_echo,
+    norm_key,
+    repeats_tail,
+    split_said,
+    words,
+)
+from ..turn import COMPLETE, INCOMPLETE, UNSURE, TurnDetector, Verdict
 from .brain import BrainError, TextDelta
 from .stt import SAMPLE_RATE as INPUT_SAMPLE_RATE
 from .stt import STTError, STTEvent
@@ -53,6 +70,17 @@ REPEAT_WINDOW_S = 2.0
 # A turn put back in the queue (something cut in before the reply began) is answered anyway
 # once this long has passed with no new words and the caller not speaking.
 PENDING_GRACE_S = 1.2
+# With no voice-activity reports, silence is judged from the transcript, which trails the voice.
+TRANSCRIPT_LAG_S = 0.4
+# Words that arrive this long after the voice detector heard the last sound were never heard by it.
+UNHEARD_WORDS_S = 1.0
+# A voice detector still reporting sound this long after the last new word is hearing noise.
+STALE_VOICE_S = 4.0
+# ...and sooner than that if the transcriber has meanwhile closed the segment: sound for this
+# long, with no words to show for it, while the transcriber heard silence.
+NOISE_S = 1.5
+# One or two words with no voice behind them, this soon after the caller's turn, are its tail.
+STRAY_WINDOW_S = 1.0
 _run_ids = itertools.count(1)
 
 
@@ -94,6 +122,7 @@ class Run:
         self.generated = False
         self.finished = False
         self.cancelled = False
+        self.turn_end: dict | None = None  # how the caller's turn was judged to be over
         self.marks: dict[str, float] = {"created": _now()}
 
     @property
@@ -140,6 +169,23 @@ class CascadeCall(CallSession):
         self._drain_timer: asyncio.Task | None = None
         self._pending_timer: asyncio.Task | None = None
         self._last_stt_at = 0.0  # when the transcriber last reported any words
+        # Turn detection: the caller's words, and the silence since their voice stopped.
+        self.turns = TurnDetector()
+        self._semantic = self.settings.turn_detection == "semantic"
+        self._endpoint_timer: asyncio.Task | None = None
+        self._turn_key = ""  # the words of the turn as last seen, to notice when they change
+        self._words_changed_at = 0.0
+        self._voice_started_at = 0.0
+        self._voice_stopped_at = 0.0
+        self._requeued_at = 0.0  # when the turn now back in the queue was first taken as finished
+        self._segment_closed_at = 0.0  # when the transcriber last closed a segment
+        # Words of the transcriber's still-open segment that already belong to an ended turn.
+        self._answered: list[str] = []
+        self._answered_text = ""
+        self._stray_key = ""
+        self._partial_ignored = False  # the words now in `partial` were judged not to be the caller's turn
+        self._turn_end: dict | None = None
+        self._last_verdict: tuple | None = None
         self._flush_waiters: dict[int, asyncio.Future] = {}
         self._bubble = 1
         self._last_caption: tuple | None = None
@@ -228,7 +274,7 @@ class CascadeCall(CallSession):
 
     async def _shutdown(self) -> None:
         self.nudges.disarm()
-        for timer in (self._hold_timer, self._drain_timer, self._pending_timer):
+        for timer in (self._hold_timer, self._drain_timer, self._pending_timer, self._endpoint_timer):
             if timer is not None:
                 timer.cancel()
         for run in (self.spec, self.active):
@@ -292,6 +338,9 @@ class CascadeCall(CallSession):
             await self._on_hold_expired(item[1])
         elif kind == "pending_expired":
             await self._on_pending_expired()
+        elif kind == "endpoint":
+            self._endpoint_timer = None
+            await self._review_turn()
         elif kind == "drain_timeout":
             await self._on_drain_timeout(item[1])
         elif kind == "fatal":
@@ -347,13 +396,25 @@ class CascadeCall(CallSession):
             return
         text = event.text.strip()
         self.log.write("stt", event=event.kind, text=text, prob=event.prob)
+        closing = event.kind == "committed"
+        if self._answered:
+            # The turn was ended before the transcriber closed this segment, so it is still
+            # reporting words that are already being answered. Only what follows them is new.
+            restated, text = split_said(text, self._answered)
+            if restated:
+                await self._take_correction(restated, final=closing)
+            if closing or not restated:
+                self._answered, self._answered_text = [], ""  # that segment is over
+            if not text and not closing:
+                return
         if text:
             self._last_stt_at = _now()
             if self._repeats_turn_being_answered(text):
                 # The transcriber re-emitted the end of the turn that was just committed. It is
                 # not new speech, so it must neither cut the reply off nor linger as a half-heard turn.
-                if event.kind == "committed":
+                if closing:
                     self.partial = ""
+                    self._close_segment()
                 self.log.write("dismissed", text=text, why="repeat of the turn being answered")
                 return
 
@@ -367,7 +428,9 @@ class CascadeCall(CallSession):
             await self._caption_caller(final=False)
             if self.spec is not None and self.spec.key != norm_key(self._turn_text()):
                 await self._discard_spec("caller kept talking")
-            await self._caller_has_floor(text)
+            self._partial_ignored = not await self._caller_has_floor(text)
+            if not self._partial_ignored:
+                await self._review_turn()
 
         elif event.kind == "eager_eot":
             if text:
@@ -376,7 +439,12 @@ class CascadeCall(CallSession):
                 return
             self.nudges.caller_spoke()
             await self._caption_caller(final=False)
-            if await self._caller_has_floor(self.partial) and self.settings.speculative:
+            self._partial_ignored = not await self._caller_has_floor(self.partial)
+            if self._partial_ignored:
+                return
+            if self._semantic:
+                await self._review_turn(probably_done=True)
+            elif self.settings.speculative:
                 await self._draft_reply()
 
         elif event.kind == "turn_resumed":
@@ -384,20 +452,28 @@ class CascadeCall(CallSession):
                 self.partial = text
             await self._discard_spec("turn resumed")
             await self._caption_caller(final=False)
+            await self._review_turn()
 
         elif event.kind == "committed":
-            self.partial = ""
+            self.partial, self._partial_ignored = "", False
             dismissed_earlier, self._segment_dismissed = self._segment_dismissed, False
             if not text:
                 # Whatever cut in came to nothing. If it had stopped a reply before it began,
                 # the caller's earlier words are still waiting for an answer.
-                await self._answer_pending()
+                self._close_segment()
+                if self._semantic:
+                    await self._review_turn()
+                else:
+                    await self._answer_pending()
                 return
             agent_text = self.active.spoken_text if self.active is not None else self.last_agent_text
             if dismissed_earlier and (is_backchannel(text) or self._is_echo(text, agent_text)):
+                self._close_segment()
                 await self._drop_segment(text)
                 return
-            if not await self._caller_has_floor(text):
+            has_floor = await self._caller_has_floor(text)
+            self._close_segment()
+            if not has_floor:
                 self._segment_dismissed = False
                 await self._drop_segment(text)
                 return
@@ -405,7 +481,15 @@ class CascadeCall(CallSession):
             self.pending.append(text)
             await self._caption_caller(final=True)
             self.log.say("caller", text)
-            await self._commit_turn()
+            if self._semantic:
+                await self._review_turn()  # the transcriber is done with it; are they?
+            else:
+                await self._commit_turn()
+
+    def _close_segment(self) -> None:
+        """The transcriber has finished a segment; what it reports next is a new one."""
+        self._segment_closed_at = _now()
+        self._stray_key = ""
 
     async def _drop_segment(self, text: str) -> None:
         """Committed speech that was only a listening noise or the agent's own echo."""
@@ -420,8 +504,36 @@ class CascadeCall(CallSession):
         run = self.active
         if run is None or not run.live or run.kind != "reply":
             return False
-        just_committed = _now() - run.marks.get("confirmed", 0.0) < REPEAT_WINDOW_S
-        return just_committed and repeats_tail(text, run.user_text)
+        # The repeat follows the transcriber closing the segment, which can be after the turn ended.
+        since = max(run.marks.get("confirmed", 0.0), self._segment_closed_at)
+        return _now() - since < REPEAT_WINDOW_S and repeats_tail(text, run.user_text)
+
+    async def _take_correction(self, restated: str, *, final: bool) -> None:
+        """The transcriber changed its mind about words that are already being answered.
+
+        Ending a turn early means acting on a transcript that is not final yet. Usually the
+        final one says the same words. When it does not ("1990" becomes "1995") and the reply
+        has not been heard, the reply is redone from the corrected words.
+        """
+        now_says = words(restated)
+        if now_says == self._answered or not (final or len(now_says) >= len(self._answered)):
+            return  # the same words, or a shorter transcript that is only running behind
+        was, self._answered, self._answered_text = self._answered_text, now_says, restated
+        run = self.active
+        fixable = run is not None and run.live and run.kind == "reply" and not run.audio_sent and not run.side_effects
+        self.log.write("transcript_revised", was=was, now=restated, redone=bool(fixable and was and run.user_text.endswith(was)))
+        if not fixable or not was or not run.user_text.endswith(was):
+            return
+        corrected = (run.user_text[: len(run.user_text) - len(was)] + restated).strip()
+        await self._interrupt(run)
+        if self.pending and self.pending[0] == run.user_text:
+            self.pending[0] = corrected
+            self._cancel_pending_timer()
+            # Same turn, same silence: only the words are different. Show the page what is being answered.
+            await self.emit("caption", role="user", id=f"u{self._bubble - 1}", text=self._turn_text(), mode="replace", final=True, dismissed=False)
+            self._turn_end = run.turn_end
+            await self._commit_turn()
+            self._turn_end = None
 
     async def _answer_pending(self) -> None:
         """Answer words that were put back in the queue when something cut in ahead of the reply."""
@@ -456,6 +568,8 @@ class CascadeCall(CallSession):
         if self.user_speaking or _now() - self._last_stt_at < PENDING_GRACE_S:
             self._arm_pending_timer()  # still talking, or still being transcribed: look again shortly
             return
+        if self._semantic and self.partial and self._vad_seen and self._last_voice_at >= self._requeued_at:
+            return  # words said aloud: the turn is the caller's again, and their words decide when it ends
         self.partial = ""  # the words that cut in never became a turn
         await self._commit_turn()
 
@@ -470,7 +584,33 @@ class CascadeCall(CallSession):
         if self._is_echo(text, run.spoken_text) and run.audio_sent:
             self._segment_dismissed = True
             return False
+        if self._is_stray(text, run):
+            self._segment_dismissed = True
+            return False
         await self._interrupt(run)
+        return True
+
+    def _is_stray(self, text: str, run: Run) -> bool:
+        """A word or two, right after the caller's own turn, with no voice behind it.
+
+        It is the tail of the turn being answered (the transcript trails the voice) or a word
+        the transcriber imagined as it closed the segment. Either way nobody spoke after the
+        reply was started, so it is not the caller taking the floor back.
+        """
+        if not self._semantic or not self._vad_seen or run.kind != "reply":
+            return False
+        began = run.marks.get("confirmed", 0.0)
+        if self.user_speaking or self._last_voice_at >= began:
+            return False
+        key = norm_key(text)
+        if key and key == self._stray_key:
+            return True  # the same words as before, still with no voice behind them
+        if len(words(text)) > 2:
+            return False
+        if not self._answered and _now() - max(began, self._segment_closed_at) >= STRAY_WINDOW_S:
+            return False
+        self._stray_key = key
+        self.log.write("dismissed", text=text, why="no voice behind it")
         return True
 
     def _is_echo(self, text: str, agent_text: str) -> bool:
@@ -501,6 +641,7 @@ class CascadeCall(CallSession):
         self._last_voice_at = _now()
         if event == "speech_start":
             self.user_speaking = True
+            self._voice_started_at = _now()
             self.nudges.disarm()
             if run is not None and run.live and not run.hold_spent:
                 if run.audio_sent and msg.get("paused"):
@@ -515,11 +656,15 @@ class CascadeCall(CallSession):
                     self._arm_hold(run, self.settings.hold_max_ms)
         elif event == "speech_end":
             self.user_speaking = False
+            # The detector reports the end only once it has heard a stretch of quiet.
+            quiet_ms = min(2000.0, max(0.0, float(msg.get("quiet_ms") or 0)))
+            self._voice_stopped_at = _now() - quiet_ms / 1000
             if run is not None and run.live and run.held:
                 self._arm_hold(run, self.settings.hold_after_speech_end_ms)
             elif self.settings.mock and hasattr(self.stt, "demo_utterance") and (run is None or not run.live):
                 self._spawn(self.stt.demo_utterance())
             self._arm_nudge_if_idle()
+        await self._review_turn()  # the silence clock just started, or stopped
 
     def _arm_hold(self, run: Run, ms: int) -> None:
         if self._hold_timer is not None:
@@ -555,6 +700,129 @@ class CascadeCall(CallSession):
     # ------------------------------------------------------------------
     # Turn decisions
     # ------------------------------------------------------------------
+    async def _review_turn(self, *, probably_done: bool = False) -> None:
+        """Look at the caller's words and the silence since, then draft a reply, end the turn, or wait.
+
+        Called whenever either changes. It keeps no state of its own: every call decides
+        afresh and leaves one timer for the next moment the answer could be different.
+
+        The transcriber has two opinions of its own: "probably finished" (`probably_done`) and
+        closing its segment. On recorded calls it gave the first at most pauses in the middle
+        of a turn and the second at nearly every long one, so neither decides. The first
+        starts a draft; the second ends a turn only when there is no silence to measure.
+        """
+        self._cancel_endpoint()
+        text = self._turn_text()
+        key = norm_key(text)
+        now = _now()
+        if key != self._turn_key:
+            self._turn_key, self._words_changed_at = key, now
+        if not self._semantic or not text or self._partial_ignored or self.ended.is_set():
+            return
+        if self.active is not None and self.active.live:
+            return  # she has the floor; whether these words take it from her was decided on arrival
+        verdict = self._judge(text)
+        quiet_since = self._quiet_since(now)
+        closed = not self.partial and not self._answered  # the transcriber has closed everything said so far
+        if closed and not verdict.incomplete and self._no_silence_to_measure(now):
+            # Its closing the segment is then the best evidence that they have stopped. With a
+            # silence clock it changes nothing: it closes on long pauses too, and the news
+            # often arrives just after the caller has started speaking again.
+            await self._end_turn(verdict, "transcriber")
+            return
+        if quiet_since is None:
+            # Still talking. Look again once the voice detector would have to be hearing noise.
+            if probably_done and self.settings.speculative and not verdict.incomplete:
+                await self._draft_reply()
+            look = self._words_changed_at + STALE_VOICE_S
+            if closed:
+                look = min(look, max(self._voice_started_at, self._words_changed_at) + NOISE_S)
+            self._arm_endpoint(look - now)
+            return
+        wait = self._silence_needed(verdict)
+        end_at = max(quiet_since + wait, self._words_changed_at + self.settings.turn_settle_ms / 1000)
+        if now >= end_at:
+            await self._end_turn(verdict, "words")
+            return
+        next_look = end_at
+        if self.settings.speculative and not (self.spec is not None and self.spec.key == key):
+            draft_at = quiet_since + max(0.0, wait - self.settings.turn_draft_lead_ms / 1000)
+            if now >= draft_at or (probably_done and not verdict.incomplete):
+                await self._draft_reply()
+            else:
+                next_look = draft_at
+        self._arm_endpoint(next_look - now)
+
+    def _judge(self, text: str) -> Verdict:
+        verdict = self.turns.judge(text, self.last_agent_text)
+        seen = (verdict.state, verdict.why, self._turn_key)
+        if seen != self._last_verdict:
+            self._last_verdict = seen
+            self.log.write("turn_verdict", verdict=verdict.state, why=verdict.why, text=text)
+        return verdict
+
+    def _silence_needed(self, verdict: Verdict) -> float:
+        s = self.settings
+        return {COMPLETE: s.turn_complete_wait_ms, UNSURE: s.turn_unsure_wait_ms, INCOMPLETE: s.turn_incomplete_wait_ms}[verdict.state] / 1000
+
+    def _quiet_since(self, now: float) -> float | None:
+        """When the caller's voice stopped, or None while they are still talking."""
+        heard = self._words_changed_at
+        if not self._vad_seen:
+            return heard + TRANSCRIPT_LAG_S  # nobody is reporting voice activity: go by the transcript
+        if self.user_speaking:
+            return heard if now - heard >= STALE_VOICE_S else None
+        if heard - self._voice_stopped_at >= UNHEARD_WORDS_S:
+            return heard  # these words came from speech the voice detector missed
+        return self._voice_stopped_at
+
+    def _no_silence_to_measure(self, now: float) -> bool:
+        """Nobody is reporting voice activity, or the detector has been hearing sound that no words came of."""
+        if not self._vad_seen:
+            return True
+        noise = self.user_speaking and min(now - self._voice_started_at, now - self._words_changed_at) >= NOISE_S
+        return noise
+
+    def _arm_endpoint(self, delay: float) -> None:
+        async def wait() -> None:
+            await asyncio.sleep(max(0.01, delay))
+            self._post("endpoint")
+
+        self._endpoint_timer = asyncio.ensure_future(wait())
+
+    def _cancel_endpoint(self) -> None:
+        if self._endpoint_timer is not None:
+            self._endpoint_timer.cancel()
+            self._endpoint_timer = None
+
+    async def _end_turn(self, verdict: Verdict, by: str) -> None:
+        """The caller's turn is over: by their words and the silence, or because the transcriber closed it."""
+        self._cancel_endpoint()
+        self._cancel_pending_timer()
+        now = _now()
+        quiet_since = self._quiet_since(now)
+        if self.partial:
+            # The transcriber has not closed this segment and will go on reporting these words.
+            self._answered = self._answered + words(self.partial)
+            self._answered_text = f"{self._answered_text} {self.partial}".strip()
+            self.pending.append(self.partial)
+            self.log.say("caller", self.partial)
+            self.partial = ""
+            await self._caption_caller(final=True)
+        silence_ms = None if quiet_since is None else max(0, round((now - quiet_since) * 1000))
+        self.log.write("turn_ended", by=by, verdict=verdict.state, why=verdict.why, silence_ms=silence_ms, text=" ".join(self.pending))
+        self._turn_end = {
+            "ended_by": by,
+            "verdict": verdict.state,
+            "why": verdict.why,
+            "silence_ms": silence_ms,
+            "quiet_since": now if quiet_since is None else quiet_since,
+        }
+        if verdict.incomplete:
+            await self.note(f"Caller stopped mid-thought ({verdict.why}); answered after {(silence_ms or 0) / 1000:.1f} s of silence.")
+        await self._commit_turn()
+        self._turn_end = None
+
     async def _draft_reply(self) -> None:
         """Start generating a reply before the turn is confirmed."""
         text = self._turn_text()
@@ -594,6 +862,7 @@ class CascadeCall(CallSession):
         if asks_for_time(text):
             self.nudges.caller_asked_for_time()
         self.active = run
+        run.turn_end, self._turn_end = self._turn_end, None
         run.marks["confirmed"] = _now()
         run.confirmed.set()
         await self._set_state("thinking")
@@ -643,6 +912,7 @@ class CascadeCall(CallSession):
             # Nothing reached the caller and nothing changed: as if it never happened.
             if run.kind == "reply":
                 self.pending.insert(0, run.user_text)  # they were still talking; keep it as one turn
+                self._requeued_at = run.marks.get("confirmed", 0.0)
                 self._arm_pending_timer()  # ...but answer it anyway if nothing more comes
             elif run.kind == "nudge":
                 self.nudges.retract()
@@ -854,10 +1124,25 @@ class CascadeCall(CallSession):
                 break
             if any(self._changes_state(use["name"]) for use in tool_uses):
                 await run.confirmed.wait()  # never act on a turn the caller has not finished
+                await self._let_the_turn_settle(run)
             run.tool_task = asyncio.ensure_future(self._use_tools(run, tool_uses))
             await asyncio.shield(run.tool_task)
             if run.end_call and all(use["name"] == "end_call" for use in tool_uses):
                 break
+
+    async def _let_the_turn_settle(self, run: Run) -> None:
+        """Speaking can start on a short silence. Booking, moving or cancelling waits for a longer one.
+
+        A turn ended on its words is ended early, so "yes ... actually, wait" can still be on
+        its way. If it arrives during this wait the reply is cancelled and nothing was changed.
+        """
+        quiet_since = (run.turn_end or {}).get("quiet_since")
+        if quiet_since is None:
+            return
+        delay = quiet_since + self.settings.turn_action_wait_ms / 1000 - _now()
+        if delay > 0:
+            self.log.write("action_held", response_id=run.id, ms=round(delay * 1000))
+            await asyncio.sleep(delay)
 
     def _changes_state(self, tool_name: str) -> bool:
         spec = self.app.registry.get(tool_name)
@@ -962,5 +1247,8 @@ class CascadeCall(CallSession):
             # End-of-turn decision -> first audio on its way to the caller.
             "commit_to_audio_ms": span("confirmed", "first_audio_sent"),
         }
+        if run.turn_end is not None:
+            # How the caller's turn was judged over: by their words or by the transcriber, and after how much silence.
+            metrics.update({f"turn_{name}": value for name, value in run.turn_end.items() if name != "quiet_since"})
         self.log.write("turn_metrics", **metrics)
         await self.emit("metric", **metrics)
