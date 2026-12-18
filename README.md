@@ -358,6 +358,17 @@ call is recorded, and every turn is timed as it happens.
 - **The summary.** `python evals/manual_summary.py` prints, per engine and scenario,
   p50 and p95 response time, the longest dead air, silences over 2 seconds, and any
   turn where she seemed to state a result before the lookup returned.
+- **Without a microphone.** `python evals/scripted_calls.py --engine live` places the
+  same ten calls with a scripted caller: the real page in headless Chromium, the
+  scenario's own script spoken into its microphone by this machine's voice (Windows),
+  the real engine on the other end. Three lines are timed by the rig because their
+  timing is the test (speaking during a lookup, changing your mind while a
+  cancellation goes through, talking over her); the rest are said when she has
+  finished and nothing is being looked up. Runs are saved the same way, under
+  `logs/scripted/tests/`, so they never mix with yours:
+  `python evals/manual_summary.py --dir logs/scripted/tests`. It is a caller who never
+  mumbles, in a room with no echo: good for checking a build and comparing two, not
+  a substitute for placing the calls yourself.
 
 Test runs are for a local server only: a shared deployment offers none of this.
 
@@ -365,7 +376,7 @@ Test runs are for a local server only: a shared deployment offers none of this.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                               # 241 tests, no keys or network needed
+pytest                               # 242 tests, no keys or network needed
 ```
 
 The turn-taking tests (`tests/test_cascade.py`) drive the engine with fake
@@ -431,5 +442,5 @@ receptionist/
 web/         index.html  app.js  audio.js  bench.js  style.css  test-scenarios.json  worklets/
              (+ gate.html, setup.html when hosted)
 main.py      entry point Vercel imports (turns on the hosted defaults)
-tests/       evals/
+tests/       evals/       (evals/scripted_calls.py places the manual test scenarios with a scripted caller)
 ```

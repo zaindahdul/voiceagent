@@ -274,6 +274,16 @@ def test_the_page_is_offered_the_delays_and_scenarios(client):
     ids = [s["id"] for s in offered["scenarios"]]
     assert ids[0] == "booking-fast" and ids[-1] == "free-form" and "lookup-timeout" in ids
     assert all(s.get("say") and s.get("pass") for s in offered["scenarios"][:-1])
+    # The longest delay is past the lookup time limit, and the page says so.
+    assert "time limit" in offered["delays"][-1]["label"] and "time limit" not in offered["delays"][-2]["label"]
+
+
+def test_a_delay_is_only_called_past_the_limit_when_there_is_one_and_it_is_shorter():
+    assert testbench.delay_label(0) == "None"
+    assert testbench.delay_label(12) == "12 s"
+    assert testbench.delay_label(30).startswith("30 s (past the 13 s time limit")
+    assert testbench.delay_label(30, limit_s=0) == "30 s"  # LOOKUP_TIMEOUT_S=0: lookups are waited on for ever
+    assert testbench.delay_label(30, limit_s=45) == "30 s"
 
 
 def test_a_test_call_is_delayed_timed_and_saved(client, settings, tmp_path):
