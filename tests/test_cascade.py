@@ -27,6 +27,7 @@ class Harness:
         self.tts = MockTTS(ms_per_char=2.0)
         self.call = CascadeCall(app, channel, brain=self.brain, tts=self.tts)
         self.stt = MockSTT(self.call._stt_event)
+        self.stt._next = len(self.stt._lines)  # these tests say the caller's lines themselves; no demo script
         self.call.stt = self.stt
         browser.call = self.call
         self.task: asyncio.Task | None = None
@@ -177,6 +178,7 @@ async def test_barge_in_stops_playback_and_history_keeps_only_what_was_heard(app
         assert cut and cut[0]["text"] == heard
         # The next request tells the model what the caller actually heard.
         await h.stt.emit("committed", "Friday please.")
+        await h.voice("speech_end")
         await browser.wait_new(mark, lambda m: m.get("type") == "audio_end")
         request = h.last_request()
         assert request[-2] == {"role": "user", "content": "Friday please."}
@@ -380,3 +382,292 @@ async def test_a_queued_turn_is_answered_even_if_no_transcript_ever_follows(app,
         await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
         assert h.last_request()[-1] == {"role": "user", "content": "I'd like to book a cleaning for next week."}
         assert len(h.brain.calls) >= calls
+
+
+# ---------------------------------------------------------------------------
+# Turn detection: the caller's words decide how long a silence has to last
+# ---------------------------------------------------------------------------
+
+DOB_QUESTION = "Could you give me your date of birth?"
+
+
+def fast_turns(settings, *, complete=60, unsure=150, incomplete=450, settle=20, draft_lead=100):
+    """The real proportions (short, medium, long), small enough for a test."""
+    settings.turn_complete_wait_ms, settings.turn_unsure_wait_ms = complete, unsure
+    settings.turn_incomplete_wait_ms, settings.turn_settle_ms = incomplete, settle
+    settings.turn_draft_lead_ms = draft_lead
+
+
+async def pause(h, text: str, *, quiet_ms: int = 0):
+    """The caller says `text` and stops talking. The transcriber has not closed the segment."""
+    await h.voice("speech_start")
+    await h.stt.emit("partial", text)
+    await h.voice("speech_end", quiet_ms=quiet_ms)
+
+
+async def test_a_finished_thought_is_answered_without_waiting_for_the_transcriber(app, channel, browser, settings):
+    fast_turns(settings)
+    async with Harness(app, channel, browser, echo_script) as h:
+        start = browser.mark()
+        await pause(h, "What time do you close on Saturdays?")
+        # No "committed" ever arrives from the transcriber: the words and the silence end the turn.
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        assert h.last_request()[-1] == {"role": "user", "content": "What time do you close on Saturdays?"}
+        metric = await browser.wait_new(start, lambda m: m.get("type") == "metric")
+        assert metric["turn_ended_by"] == "words" and metric["turn_verdict"] == "complete"
+        assert metric["turn_why"] == "asked a question"
+
+
+async def test_a_pause_in_the_middle_of_a_thought_does_not_end_the_turn(app, channel, browser, settings):
+    fast_turns(settings)
+    async with Harness(app, channel, browser, echo_script) as h:
+        calls = len(h.brain.calls)
+        await pause(h, "I'd like to book a")
+        await h.settle(0.25)  # far longer than a finished thought would need
+        assert h.call.active is None and h.call.spec is None and len(h.brain.calls) == calls
+        # Even the transcriber giving up on the segment does not end it: the words say there is more.
+        await h.stt.emit("committed", "I'd like to book a")
+        await h.settle(0.05)
+        assert h.call.active is None and len(h.brain.calls) == calls
+        start = browser.mark()
+        await pause(h, "cleaning for next week.")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        assert h.last_request()[-1] == {"role": "user", "content": "I'd like to book a cleaning for next week."}
+        assert len(h.brain.calls) == calls + 1, "one turn, answered once"
+
+
+async def test_a_caller_who_trails_off_is_still_answered_after_a_long_silence(app, channel, browser, settings):
+    fast_turns(settings, incomplete=300)
+    async with Harness(app, channel, browser, echo_script) as h:
+        start = browser.mark()
+        await pause(h, "I need to, um")
+        await h.settle(0.12)
+        assert h.call.active is None
+        metric = await browser.wait_new(start, lambda m: m.get("type") == "metric", timeout=3)
+        assert metric["turn_verdict"] == "incomplete" and metric["turn_silence_ms"] >= 300
+        assert h.last_request()[-1] == {"role": "user", "content": "I need to, um"}
+        notes = [m["message"] for m in browser.messages[start:] if m.get("type") == "event"]
+        assert any("mid-thought" in note for note in notes)
+
+
+async def test_an_answer_that_is_missing_a_piece_is_waited_for(app, channel, browser, settings):
+    fast_turns(settings)
+    async with Harness(app, channel, browser, lambda m: (DOB_QUESTION, [])) as h:
+        start = await h.caller_says("Hi, I need to move my appointment.")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        await h.settle()
+        calls = len(h.brain.calls)
+        await pause(h, "Sure.")  # agreed to answer, has not answered
+        await h.settle(0.2)
+        assert h.call.active is None and len(h.brain.calls) == calls
+        await pause(h, "Sure. It's November 2nd.")  # a date of birth with no year yet
+        await h.settle(0.2)
+        assert h.call.active is None and len(h.brain.calls) == calls
+        start = browser.mark()
+        await pause(h, "Sure. It's November 2nd, 1975.")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        assert h.last_request()[-1] == {"role": "user", "content": "Sure. It's November 2nd, 1975."}
+
+
+async def test_a_sentence_with_nothing_to_act_on_gets_the_middle_wait(app, channel, browser, settings):
+    fast_turns(settings, complete=40, unsure=300, draft_lead=250)
+    async with Harness(app, channel, browser, echo_script) as h:
+        start = browser.mark()
+        await pause(h, "Hi, Maya. I'm calling about my husband.")
+        await h.settle(0.15)  # a finished request would have been answered by now
+        assert h.call.active is None
+        assert h.call.spec is not None, "a reply is drafted while she waits"
+        metric = await browser.wait_new(start, lambda m: m.get("type") == "metric")
+        assert metric["turn_verdict"] == "unsure" and metric["head_start_ms"] > 100
+
+
+async def test_the_silence_is_counted_from_when_the_voice_really_stopped(app, channel, browser, settings):
+    fast_turns(settings, complete=250)
+    async with Harness(app, channel, browser, echo_script) as h:
+        start = browser.mark()
+        # The browser reports the end of speech only after hearing 250 ms of quiet; that quiet counts.
+        await pause(h, "Do you take MetLife?", quiet_ms=250)
+        metric = await browser.wait_new(start, lambda m: m.get("type") == "metric", timeout=1)
+        assert 250 <= metric["turn_silence_ms"] < 400
+
+
+async def test_words_that_are_already_being_answered_are_not_heard_twice(app, channel, browser, settings):
+    fast_turns(settings)
+    async with Harness(app, channel, browser, echo_script, first_token_delay=0.4) as h:
+        start = browser.mark()
+        await pause(h, "Do you take MetLife")
+        await h.settle(0.25)
+        reply = h.call.active
+        assert reply is not None, "ended on the words, ahead of the transcriber"
+        # The transcriber is still on the same segment: it repeats it, tidies it, then closes it.
+        await h.stt.emit("partial", "Do you take MetLife?")
+        await h.stt.emit("eager_eot", "Do you take MetLife?", 0.7)
+        await h.stt.emit("committed", "Do you take MetLife?")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        await h.settle()
+        assert not reply.cancelled and len(h.brain.calls) == 1
+        assert [m["content"] for m in h.call.history.messages if m["role"] == "user"][-1] == "Do you take MetLife"
+        assert h.call.pending == [] and h.call.partial == ""
+
+
+async def test_a_caller_who_carries_on_after_an_early_end_is_one_turn(app, channel, browser, settings):
+    fast_turns(settings)
+    async with Harness(app, channel, browser, echo_script, first_token_delay=0.3) as h:
+        await pause(h, "Do you take MetLife?")
+        await h.settle(0.2)
+        first = h.call.active
+        assert first is not None and not first.audio_sent
+        start = browser.mark()
+        # Same segment at the transcriber, now with more words on the end.
+        await h.voice("speech_start")
+        await h.stt.emit("partial", "Do you take MetLife? And are you open")
+        await h.settle()
+        assert first.cancelled and h.call.partial == "And are you open"
+        await h.stt.emit("partial", "Do you take MetLife? And are you open on Saturdays?")
+        await h.voice("speech_end")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        assert h.last_request()[-1] == {"role": "user", "content": "Do you take MetLife? And are you open on Saturdays?"}
+        await h.stt.emit("committed", "Do you take MetLife? And are you open on Saturdays?")
+        await h.settle()
+        assert len([m for m in h.call.history.messages if m["role"] == "user" and "MetLife" in str(m["content"])]) == 1
+
+
+async def test_a_transcript_corrected_after_the_turn_ended_is_answered_as_corrected(app, channel, browser, settings):
+    fast_turns(settings)
+    async with Harness(app, channel, browser, lambda m: (DOB_QUESTION, []), first_token_delay=0.25) as h:
+        start = await h.caller_says("Hi, I need to move my appointment.")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        await h.settle()
+        h.brain.first_token_delay = 0.25
+        await pause(h, "June 2nd, 1990.")  # the transcriber's first guess at "nineteen ninety-five"
+        await h.settle(0.15)
+        wrong = h.call.active
+        assert wrong is not None and wrong.user_text == "June 2nd, 1990."
+        start = browser.mark()
+        await h.stt.emit("partial", "June 2nd, 1995.")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        assert wrong.cancelled
+        assert h.last_request()[-1] == {"role": "user", "content": "June 2nd, 1995."}
+        users = [m["content"] for m in h.call.history.messages if m["role"] == "user"]
+        assert "June 2nd, 1990." not in users
+
+
+async def test_a_stray_word_with_no_voice_behind_it_does_not_cut_the_reply_off(app, channel, browser, settings):
+    fast_turns(settings)
+    async with Harness(app, channel, browser, lambda m: ("We take MetLife and most other plans.", [])) as h:
+        browser.autoplay = False
+        start = browser.mark()
+        await pause(h, "Do you take MetLife?")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        run = h.call.active
+        assert run is not None and run.audio_sent
+        # The transcriber closes the segment, then imagines a word. Nobody has made a sound.
+        await h.stt.emit("committed", "Do you take MetLife?")
+        await h.stt.emit("partial", "I")
+        await h.settle()
+        assert h.call.active is run and not run.cancelled
+        await h.stt.emit("committed", "")
+        await browser.finish_playback(run.id)
+        await h.settle()
+        assert len(h.brain.calls) == 1 and h.call.state == "listening"
+        # The same word with a voice behind it is the caller cutting in.
+    async with Harness(app, channel, browser, lambda m: ("We take MetLife and most other plans.", [])) as h:
+        browser.autoplay = False
+        start = browser.mark()
+        await pause(h, "Do you take MetLife?")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        run = h.call.active
+        await h.voice("speech_start", paused=True)
+        await h.stt.emit("partial", "Wait")
+        await h.settle()
+        assert run.cancelled and h.call.active is None
+
+
+async def test_booking_waits_for_a_longer_silence_than_speaking_does(app, channel, browser, settings, ehr):
+    fast_turns(settings)
+    settings.turn_action_wait_ms = 400
+    slot = ehr.find_open_slots(appointment_type="cleaning")["slots"][0]["slot_id"]
+
+    def script(messages):
+        last = messages[-1]
+        if last["role"] == "system":
+            return "Are you still there?", []
+        if last["role"] == "user" and not isinstance(last["content"], str):
+            return "You're all set.", []
+        said = [m["content"] for m in messages if m["role"] == "user" and isinstance(m["content"], str)]
+        if "wait" in said[-1].lower():
+            return "No problem, what would you like instead?", []
+        return "Booking that now.", [
+            tool_use("find_patient", last_name="Chen", date_of_birth="1988-03-14"),
+            tool_use("book_appointment", patient_id="P-1001", slot_id=slot, appointment_type="cleaning"),
+        ]
+
+    async with Harness(app, channel, browser, script) as h:
+        before = len(ehr.appointments)
+        await pause(h, "Yes, book it.")
+        await h.settle(0.2)
+        assert h.call.active is not None, "she has started on the reply"
+        assert len(ehr.appointments) == before, "but has not booked anything yet"
+        start = browser.mark()
+        await h.voice("speech_start")
+        await h.stt.emit("partial", "Yes, book it. Actually, wait.")
+        await h.voice("speech_end")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end", timeout=3)
+        await h.settle(0.5)
+        assert len(ehr.appointments) == before, "the change of mind arrived in time"
+
+    async with Harness(app, channel, browser, script) as h:
+        before = len(ehr.appointments)
+        start = browser.mark()
+        await pause(h, "Yes, book it.")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end", timeout=3)
+        await h.settle()
+        assert len(ehr.appointments) == before + 1
+
+
+async def test_the_transcribers_own_end_of_turn_can_still_be_used_alone(app, channel, browser, settings):
+    fast_turns(settings)
+    settings.turn_detection = "transcriber"
+    async with Harness(app, channel, browser, echo_script) as h:
+        calls = len(h.brain.calls)
+        await pause(h, "What time do you close on Saturdays?")
+        await h.settle(0.3)
+        assert h.call.active is None and len(h.brain.calls) == calls, "words alone do not end the turn in this mode"
+        start = browser.mark()
+        await h.stt.emit("committed", "I'd like to book a")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        assert h.last_request()[-1] == {"role": "user", "content": "I'd like to book a"}
+
+
+async def test_the_transcriber_closing_a_segment_late_does_not_end_a_turn_the_caller_has_resumed(app, channel, browser, settings):
+    # Seen on recorded calls: the transcriber closes on a long pause, and the news arrives just
+    # after the caller has started speaking again, with a reply already drafted and ready to play.
+    fast_turns(settings, complete=200)
+    async with Harness(app, channel, browser, echo_script) as h:
+        await pause(h, "I'm not ready to book anything today.")
+        await h.settle(0.1)  # a pause, shorter than a finished thought needs
+        await h.voice("speech_start")
+        await h.stt.emit("committed", "I'm not ready to book anything today.")
+        await h.settle(0.3)
+        assert h.call.active is None, "she does not start talking over them"
+        start = browser.mark()
+        await h.stt.emit("partial", "Do you take MetLife?")
+        await h.voice("speech_end")
+        await browser.wait_new(start, lambda m: m.get("type") == "audio_end")
+        assert h.last_request()[-1] == {"role": "user", "content": "I'm not ready to book anything today. Do you take MetLife?"}
+
+
+async def test_a_voice_detector_stuck_on_noise_does_not_hold_the_turn_open(app, channel, browser, settings, monkeypatch):
+    from receptionist.engines import cascade
+
+    monkeypatch.setattr(cascade, "NOISE_S", 0.15)
+    fast_turns(settings)
+    async with Harness(app, channel, browser, echo_script) as h:
+        start = browser.mark()
+        await h.voice("speech_start")  # ...and it never reports the end
+        await h.stt.emit("partial", "What time do you close?")
+        await h.stt.emit("committed", "What time do you close?")  # the transcriber heard them stop
+        await h.settle(0.05)
+        assert h.call.active is None, "sound that has only just started could be the caller"
+        metric = await browser.wait_new(start, lambda m: m.get("type") == "metric")
+        assert metric["turn_ended_by"] == "transcriber"

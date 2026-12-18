@@ -23,6 +23,9 @@ and, for voice-activity and end-of-turn detection:
 
   cascade        ElevenLabs reports it directly: first words recognised, "probably finished",
                  and "finished" are each timed against the true start and end of the speech.
+                 The engine's own decision (receptionist/turn.py) is reported next to it: how
+                 each turn was judged over, and after how much silence. To hear the difference,
+                 run once more with --turn-detection transcriber (saved to cascade-transcriber/).
   live           GPT-Live decides for itself when a caller is done and exposes no such events,
                  so it is observed from outside: where its transcript places the caller's
                  words on its own timeline, and how long after the last word it answers.
@@ -71,6 +74,7 @@ from receptionist.tools import ToolOutcome, ToolRegistry  # noqa: E402
 AGENT_RATE = 24000  # Hz: both engines produce mono 16-bit audio at this rate
 FRAME_MS = 20
 VOICED = 500  # a sample this loud (of 32768) counts as sound, about -36 dBFS
+VAD_HANG_MS = 250  # like the page's voice detector: this much quiet before speech is called over
 NO_REPLY_S = 15.0
 REPLY_LIMIT_S = 60.0  # however long she talks or works, the caller's next line waits no longer than this
 MAX_CALL_S = 170.0
@@ -555,9 +559,26 @@ class CascadeLine(Line):
         self.messages: list[dict] = []
         self.outcomes: list[Any] = []
         self._playing: dict[int, dict] = {}  # response id -> {"started": wall clock, "ms": audio so far, "ended": bool}
+        self._voiced = False
+        self._quiet_ms = 0
+
+    async def _activity(self, event: str) -> None:
+        """Not per line of dialogue: the detector in `_deliver` reports every pause, as the page does."""
 
     async def _deliver(self, frame: bytes) -> None:
         await self.call.on_client_audio(frame)
+        # The page's detector hears each pause inside a sentence as speech stopping and starting
+        # again. The engine has to cope with exactly that, so the benchmark reports it the same way.
+        if max(map(abs, samples_of(frame)), default=0) > VOICED:
+            self._quiet_ms = 0
+            if not self._voiced:
+                self._voiced = True
+                await self.call.on_client_json({"type": "activity", "who": "user", "event": "speech_start", "paused": False})
+        elif self._voiced:
+            self._quiet_ms += FRAME_MS
+            if self._quiet_ms >= VAD_HANG_MS:
+                self._voiced = False
+                await self.call.on_client_json({"type": "activity", "who": "user", "event": "speech_end", "quiet_ms": self._quiet_ms})
 
     def _played_ms(self, info: dict) -> float:
         return max(0.0, min(info["ms"], (now() - info["started"]) * 1000))
@@ -602,7 +623,7 @@ class CascadeLine(Line):
         elif kind == "caption" and msg.get("role") == "user" and msg.get("final") and not msg.get("dismissed") and turn is not None:
             turn.heard = msg.get("text") or ""
         elif kind == "metric" and msg.get("kind") == "reply" and turn is not None and not turn.engine_metric:
-            turn.engine_metric = {k: v for k, v in msg.items() if k.endswith("_ms")}
+            turn.engine_metric = {k: v for k, v in msg.items() if k.endswith("_ms") or k.startswith("turn_")}
         elif kind == "tool":
             self.outcomes.append(SimpleNamespace(name=msg.get("name"), args=msg.get("args"), ok=msg.get("ok"), data=msg.get("result") or {}, ms=msg.get("ms")))
         elif kind == "error":
@@ -787,7 +808,8 @@ def spread(values: list[float]) -> str:
 def summarise(engine: str, results: list[dict], settings: Any) -> str:
     turns = [t for r in results for t in r["turns"]]
     models = (f"voice model `{settings.live_model}`, backend `{settings.live_backend_model}`" if engine == "live"
-              else f"speech-to-text `{settings.eleven_stt_model}`, brain `{settings.claude_model}`, voice `{settings.eleven_tts_model}`")
+              else f"speech-to-text `{settings.eleven_stt_model}`, brain `{settings.claude_model}`, voice `{settings.eleven_tts_model}`, "
+                   f"turn detection `{settings.turn_detection}`")
     lines = [
         f"Engine: **{engine}** ({models}). {len(results)} calls, {len(turns)} caller turns, audio streamed in real time.",
         "",
@@ -825,8 +847,12 @@ def summarise(engine: str, results: list[dict], settings: Any) -> str:
             f"- **Speech detected** (first words recognised after the caller starts): {spread([t['stt_first_words_after_start_ms'] for t in turns])}",
             f"- **\"Probably finished\"** after the caller actually stops: {spread([t['stt_probably_done_after_end_ms'] for t in turns])}",
             f"- **\"Finished\"** (turn committed) after the caller actually stops: {spread([t['stt_done_after_end_ms'] for t in turns])}",
-            f"- **Judged finished while the caller was still speaking:** {sum(1 for t in turns if t['stt_early_done'])} of {len(turns)} turns "
-            f"(and judged probably finished mid-speech in {sum(1 for t in turns if t['stt_early_probably_done'])})",
+            f"- **Judged finished while the caller was still speaking:** {sum(1 for t in turns if t.get('stt_early_done'))} of {len(turns)} turns "
+            f"(and judged probably finished mid-speech in {sum(1 for t in turns if t.get('stt_early_probably_done'))})",
+            "",
+            "The engine's own end-of-turn decision (the caller's words, then the silence):",
+            "",
+            *turn_decisions(turns),
             "",
             "Where the rest of the time goes, as the engine timed itself:",
             "",
@@ -851,6 +877,25 @@ def summarise(engine: str, results: list[dict], settings: Any) -> str:
     return "\n".join(lines)
 
 
+def turn_decisions(turns: list[dict]) -> list[str]:
+    """How the cascade engine judged each caller turn over, from the metric it reports per reply."""
+    judged = [t["engine_metric"] for t in turns if t["engine_metric"].get("turn_verdict")]
+    if not judged:
+        return ["- Not in use on this run: every turn ended when the transcriber said so."]
+    by_words = [m for m in judged if m.get("turn_ended_by") == "words"]
+    lines = [f"- **Turns ended on the caller's words:** {len(by_words)} of {len(judged)} (the rest when the transcriber closed the segment first)"]
+    for verdict, label in (("complete", "a finished thought"), ("unsure", "a sentence with nothing to act on yet"), ("incomplete", "an unfinished thought")):
+        group = [m for m in judged if m["turn_verdict"] == verdict]
+        if group:
+            reasons = sorted({m["turn_why"] for m in group})
+            lines.append(f"- **Judged {label}:** {len(group)} turns, silence before answering {spread([m.get('turn_silence_ms') for m in group])}"
+                         f" ({'; '.join(reasons[:6])}{'; ...' if len(reasons) > 6 else ''})")
+    ended = [t["first_byte_ms"] - t["engine_metric"]["commit_to_audio_ms"] for t in turns
+             if t["first_byte_ms"] is not None and t["engine_metric"].get("commit_to_audio_ms") is not None and t["engine_metric"].get("turn_verdict")]
+    lines.append(f"- **Turn taken as finished** after the caller actually stops: {spread(ended)}")
+    return lines
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--engine", choices=("live", "cascade"), default="live")
@@ -860,12 +905,17 @@ async def main() -> int:
     parser.add_argument("--report", action="store_true", help="place no calls: rebuild the summary from the saved results")
     parser.add_argument("--max-turns", type=int, default=8, help="caller turns before the harness hangs up")
     parser.add_argument("--caller-voice", help="ElevenLabs voice id for the caller (default: the receptionist's own voice)")
+    parser.add_argument("--turn-detection", choices=("semantic", "transcriber"),
+                        help="cascade only: how a caller's turn is judged over (default: the app's setting, TURN_DETECTION)")
     args = parser.parse_args()
     chosen = [s for s in CALLS if not args.only or s.name == args.only][args.skip :][: args.limit]
+    turn_detection = args.turn_detection or get_settings().turn_detection
+    # The transcriber-only run is the comparison, so it gets a folder of its own.
+    folder = "cascade-transcriber" if args.engine == "cascade" and turn_detection == "transcriber" else args.engine
     if args.report:
-        out_dir = ROOT / "evals" / "out" / "voice" / args.engine
+        out_dir = ROOT / "evals" / "out" / "voice" / folder
         saved = [json.loads((out_dir / f"{s.name}.json").read_text(encoding="utf-8")) for s in CALLS if (out_dir / f"{s.name}.json").exists()]
-        summary = summarise(args.engine, saved, get_settings())
+        summary = summarise(args.engine, saved, dataclasses.replace(get_settings(), turn_detection=turn_detection))
         (out_dir / "voice-calls.md").write_text(summary + "\n", encoding="utf-8")
         print(summary)
         return 0
@@ -874,7 +924,7 @@ async def main() -> int:
         return 2
 
     # A long first fuse, so the silence policy does not speak while the simulated caller is composing a line.
-    settings = dataclasses.replace(get_settings(), nudge_first_s=25.0, mock=False)
+    settings = dataclasses.replace(get_settings(), nudge_first_s=25.0, mock=False, turn_detection=turn_detection)
     needed = [("ELEVENLABS_API_KEY", settings.elevenlabs_api_key), ("ANTHROPIC_API_KEY", settings.anthropic_api_key_set)]
     if args.engine == "live":
         needed.append(("OPENAI_API_KEY", settings.openai_api_key))
@@ -882,7 +932,7 @@ async def main() -> int:
     if missing:
         print("Missing in .env:", ", ".join(missing))
         return 2
-    out_dir = ROOT / "evals" / "out" / "voice" / args.engine
+    out_dir = ROOT / "evals" / "out" / "voice" / folder
     out_dir.mkdir(parents=True, exist_ok=True)
     brain = ClaudeBrain(settings)
     results = []

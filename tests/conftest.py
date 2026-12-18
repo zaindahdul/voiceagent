@@ -38,6 +38,11 @@ def settings(tmp_path) -> Settings:
     # Short fuses so turn-taking tests run in milliseconds.
     s.nudge_first_s, s.nudge_second_s, s.nudge_final_s, s.nudge_patient_s = 0.25, 0.25, 0.25, 1.0
     s.hold_max_ms, s.hold_after_speech_end_ms = 250, 120
+    # Turn detection with its real proportions (short, medium, long) at a test's scale, and no
+    # pause before a booking, so tests that book do not each sit through it.
+    s.turn_detection, s.turn_action_wait_ms = "semantic", 0
+    s.turn_complete_wait_ms, s.turn_unsure_wait_ms, s.turn_incomplete_wait_ms = 60, 150, 450
+    s.turn_settle_ms, s.turn_draft_lead_ms = 20, 100
     s.ehr_latency_ms = 0
     # Slow-lookup behaviour is pinned so that only the tests about it depend on it: nothing
     # is fetched ahead of time or started from half a sentence unless a test turns it on.

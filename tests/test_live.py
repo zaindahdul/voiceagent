@@ -342,3 +342,89 @@ async def test_no_check_in_while_the_caller_is_talking(app, channel, browser, se
         h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 0})
         await asyncio.sleep(0.6)
         assert not h.conn.of("session.instructions.append")
+
+
+# ---------------------------------------------------------------------------
+# Goodbyes: on real calls the voice model sometimes signs off and never asks to hang up
+# ---------------------------------------------------------------------------
+
+
+def _said(role: str, text: str, at_ms: int, n: int) -> dict:
+    kind = "session.input_transcript.delta" if role == "user" else "session.output_transcript.delta"
+    return {"type": kind, "event_id": f"bye_{n}", "start_ms": at_ms, "end_ms": at_ms + 600, "delta": text}
+
+
+def test_what_counts_as_a_goodbye():
+    from receptionist.engines.live import is_sign_off
+
+    for text in ("Thanks, Maya. Goodbye.", "Okay, thanks. Bye.", "Bye, Maya.", "No problem at all, Elena. Take care.",
+                 "Thanks, see you tomorrow.", "You too, have a great day!", "Take care, Elena."):
+        assert is_sign_off(text), text
+    for text in ("Perfect. I'll take care of that now.", "Anything else before we say goodbye?", "Could you see if you have Friday?",
+                 "I have a good day free on Thursday.", "Bye. Oh wait, what time do you open on Friday", ""):
+        assert not is_sign_off(text), text
+
+
+async def test_the_server_hangs_up_when_both_sides_said_goodbye_and_the_model_never_asks(app, channel, browser, monkeypatch):
+    from receptionist.engines import live
+
+    monkeypatch.setattr(live, "_GOODBYE_GRACE_S", 0.15)
+    async with Harness(app, channel, browser) as h:
+        h.conn.push(_said("user", " I'll call back when I have my records. Thanks, Maya. Goodbye.", 60_000, 1))
+        h.conn.push(_said("agent", " No problem at all, Elena. Take care.", 63_000, 2))
+        await h.until(lambda: h.call.ended.is_set())
+        assert h.conn.of("session.close") and h.call.end_reason == "call ended after goodbyes"
+        assert any("did not ask to hang up" in m.get("message", "") for m in browser.of("event"))
+
+
+async def test_a_caller_who_says_bye_to_a_receptionist_who_already_signed_off_is_not_left_hanging(app, channel, browser, monkeypatch):
+    from receptionist.engines import live
+
+    monkeypatch.setattr(live, "_GOODBYE_GRACE_S", 0.15)
+    async with Harness(app, channel, browser) as h:
+        h.conn.push(_said("agent", " We'll be here when you're ready. Take care.", 60_000, 1))
+        h.conn.push(_said("user", " Thanks, Maya. Goodbye.", 63_000, 2))  # ...and she says nothing more
+        await h.until(lambda: h.call.ended.is_set())
+        assert h.call.end_reason == "call ended after goodbyes"
+
+
+async def test_no_hang_up_while_the_caller_still_has_something_to_say(app, channel, browser, monkeypatch):
+    from receptionist.engines import live
+
+    monkeypatch.setattr(live, "_GOODBYE_GRACE_S", 0.15)
+    async with Harness(app, channel, browser) as h:
+        h.conn.push(_said("user", " Okay, bye.", 60_000, 1))
+        h.conn.push(_said("agent", " Bye now, take care.", 62_000, 2))
+        h.conn.push(_said("user", " Oh wait, what time do you open on Friday", 62_700, 3))  # same breath: one caller line
+        await asyncio.sleep(0.5)
+        assert not h.call.ended.is_set() and not h.conn.of("session.close")
+        # A thank-you is not a goodbye, and "take care of" is not a sign-off.
+        h.conn.push(_said("user", " Great, thanks so much.", 70_000, 4))
+        h.conn.push(_said("agent", " Perfect. I'll take care of that now.", 72_000, 5))
+        await asyncio.sleep(0.5)
+        assert not h.call.ended.is_set()
+
+
+async def test_when_the_model_does_ask_to_hang_up_the_fallback_stays_out_of_the_way(app, channel, browser, monkeypatch):
+    from receptionist.engines import live
+
+    monkeypatch.setattr(live, "_GOODBYE_GRACE_S", 0.15)
+    async with Harness(app, channel, browser) as h:
+        h.conn.push(_said("user", " That's everything, thanks. Bye!", 60_000, 1))
+        h.conn.push(_said("agent", " You're welcome. Take care!", 62_000, 2))
+        h.conn.push({"type": "session.delegation.created", "event_id": "d1", "offset_ms": 62_500, "delegation": {"id": "item_bye", "type": "delegation", "target": "responses"}})
+        h.backend_event("item_bye", {"type": "response.created"}, "r1")
+        h.backend_event("item_bye", h.function_call("call_end", "end_call", reason="caller finished"), "r2")
+        h.backend_event("item_bye", {"type": "response.completed"}, "r3")
+        await h.until(lambda: h.call.ended.is_set(), timeout=8)
+        assert h.call.end_reason == "agent ended the call"
+        assert not any("did not ask to hang up" in m.get("message", "") for m in browser.of("event"))
+
+
+async def test_the_backend_service_tier_is_opt_in(app, channel, browser, monkeypatch):
+    monkeypatch.delenv("LIVE_BACKEND_TIER", raising=False)
+    async with Harness(app, channel, browser) as h:
+        assert "service_tier" not in h.openai.created["session"]["delegation"]["responses"]
+    monkeypatch.setenv("LIVE_BACKEND_TIER", "priority")
+    async with Harness(app, channel, browser) as h:
+        assert h.openai.created["session"]["delegation"]["responses"]["service_tier"] == "priority"

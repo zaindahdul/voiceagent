@@ -27,6 +27,7 @@ import anthropic
 
 from ..config import Settings
 from ..history import demote_system_notes
+from ..lookups import direct_reply
 from ..tools import CallContext, ToolOutcome, ToolRegistry
 
 
@@ -189,8 +190,13 @@ async def run_tool_loop(
     ctx: CallContext,
     on_tool: ToolCallback | None = None,
     max_rounds: int = 6,
+    direct_offers: bool = False,
 ) -> tuple[str, list[dict]]:
-    """Run a complete tool-using turn. Returns (final text, messages produced)."""
+    """Run a complete tool-using turn. Returns (final text, messages produced).
+
+    With `direct_offers`, a search for openings the model flagged `offer_directly` is
+    answered from the result itself, as the cascade engine does, with no further pass.
+    """
     produced: list[dict] = []
     text = ""
     for _ in range(max_rounds):
@@ -217,4 +223,11 @@ async def run_tool_loop(
         produced.append({"role": "user", "content": results})
         if ctx.end_call_requested and all(use["name"] == "end_call" for use in tool_uses):
             break
+        given = tool_uses[0].get("input") if len(tool_uses) == 1 else None
+        if direct_offers and isinstance(given, dict) and given.get("offer_directly") is True and outcomes[0].ok:
+            offer = direct_reply(outcomes[0].name, outcomes[0].data)
+            if offer:
+                text = f"{text} {offer}".strip()
+                produced.append({"role": "assistant", "content": [{"type": "text", "text": offer}]})
+                break
     return text, produced

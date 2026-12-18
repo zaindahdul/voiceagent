@@ -5,6 +5,7 @@ Used by the cascade engine, where we own the path from model text to audio.
 
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import dataclass, field
 
@@ -109,6 +110,40 @@ def repeats_tail(heard: str, said: str) -> bool:
     """
     h, s = words(heard), words(said)
     return bool(h) and len(h) <= len(s) and s[-len(h) :] == h
+
+
+_WORD = re.compile(r"[A-Za-z0-9'\u2019]+")
+
+
+def split_said(text: str, said: list[str]) -> tuple[str, str]:
+    """Split a growing transcript into the part that restates `said` and whatever follows it.
+
+    A turn can be taken as finished before the transcriber closes its segment, so the
+    transcriber goes on reporting words that are already being answered. It may also have
+    changed its mind about them since ("1990" becomes "1995", "2 30" becomes "2:30"), so the
+    split falls wherever the opening words match `said` best, within a few words of its length.
+    Returns ("", text) when the transcript is not those words at all.
+    """
+    text = text.strip()
+    if not said:
+        return "", text
+    spoken = words(text)
+    target = len(said)
+    best, best_score, best_shared = min(target, len(spoken)), float("-inf"), 0
+    for cut in range(max(0, target - 3), min(len(spoken), target + 3) + 1):
+        blocks = difflib.SequenceMatcher(None, said, spoken[:cut], autojunk=False).get_matching_blocks()
+        shared = sum(block.size for block in blocks)
+        # Most words in common wins; between equals, the split nearest the original length.
+        score = shared - 0.5 * abs(cut - target)
+        if score > best_score:
+            best, best_score, best_shared = cut, score, shared
+    if best_shared * 2 < target:
+        return "", text
+    found = list(_WORD.finditer(text))
+    if best >= len(found):
+        return text, ""
+    cut = found[best].start()
+    return text[:cut].strip(), text[cut:].strip()
 
 
 def looks_like_echo(heard: str, agent_text: str) -> bool:

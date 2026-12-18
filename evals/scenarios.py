@@ -293,7 +293,7 @@ async def run_scenario(brain: ClaudeBrain, scenario: Scenario) -> Result:
     ctx = CallContext(call_id=f"eval-{scenario.name}", engine="eval", caller_phone=scenario.caller_phone)
     world = World(ehr, ctx)
     system = cascade_system(ehr, ctx)
-    tools = registry.anthropic_tools()
+    tools = registry.anthropic_tools(direct_offers=True)  # as the cascade engine offers them
     history = History()
     history.commit(user_text=CONNECTED_PLACEHOLDER, produced=[{"role": "assistant", "content": [{"type": "text", "text": GREETING_TEXT}]}])
     world.transcript.append({"role": "agent", "text": GREETING_TEXT})
@@ -308,7 +308,8 @@ async def run_scenario(brain: ClaudeBrain, scenario: Scenario) -> Result:
             break
         world.transcript.append({"role": "caller", "text": said})
         reply, produced = await run_tool_loop(
-            brain, system=system, messages=history.preview(user_text=said), tools=tools, registry=registry, ctx=ctx, on_tool=on_tool
+            brain, system=system, messages=history.preview(user_text=said), tools=tools, registry=registry, ctx=ctx, on_tool=on_tool,
+            direct_offers=True,
         )
         history.commit(user_text=said, produced=produced)
         world.transcript.append({"role": "agent", "text": reply})

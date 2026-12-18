@@ -872,6 +872,28 @@ def compare(before_dir: Path, after_dir: Path) -> str:
     return "\n".join(rows)
 
 
+def save(out_dir: Path, results: list[dict], settings: Any, local: bool) -> str:
+    """Merge these results into the folder's results.json and rewrite its summary. Returns the summary."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    existing = out_dir / "results.json"
+    merged = {(r["scenario"], r["case"]): r for r in (json.loads(existing.read_text(encoding="utf-8")) if existing.exists() else [])}
+    merged.update({(r["scenario"], r["case"]): r for r in results})
+    ordered = sorted(merged.values(), key=lambda r: (list(SCENARIOS).index(r["scenario"]), list(CASES).index(r["case"])))
+    existing.write_text(json.dumps(ordered, indent=2, ensure_ascii=False), encoding="utf-8")
+    text = "\n\n".join(
+        [
+            f"Cascade engine, brain `{settings.claude_model}`, voice "
+            + (f"this machine's built-in speech, held to ElevenLabs' measured first-audio delay ({VOICE_FIRST_AUDIO_S * 1000:.0f} ms)" if local else f"`{settings.eleven_tts_model}`")
+            + ". Times are from the moment the caller stops speaking.",
+            summary_table(ordered),
+            "Where the time goes in the turn (the engine's own marks):",
+            stage_table(ordered),
+        ]
+    )
+    (out_dir / "summary.md").write_text(text + "\n", encoding="utf-8")
+    return text
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--label", default="run", help="name of the output folder under evals/out/dead_air/")
@@ -907,28 +929,14 @@ async def main() -> int:
                 print(f"{scenario} {case}: failed: {type(err).__name__}: {err}")
                 continue
             results.append(result)
+            save(out_dir, results, settings, local)  # after every call, so an interrupted run keeps what it measured
             print(describe(result), flush=True)
             for line in result["said"]:
                 print(f"        {line['at_s']:>6.2f} s  {line['text']}" + ("  [cut short]" if line.get("cut_short") else ""))
             for note in result["errors"] + result["notes"]:
                 print(f"        ! {note}")
 
-    existing = out_dir / "results.json"
-    merged = {(r["scenario"], r["case"]): r for r in (json.loads(existing.read_text(encoding="utf-8")) if existing.exists() else [])}
-    merged.update({(r["scenario"], r["case"]): r for r in results})
-    ordered = sorted(merged.values(), key=lambda r: (list(SCENARIOS).index(r["scenario"]), list(CASES).index(r["case"])))
-    existing.write_text(json.dumps(ordered, indent=2, ensure_ascii=False), encoding="utf-8")
-    text = "\n\n".join(
-        [
-            f"Cascade engine, brain `{settings.claude_model}`, voice "
-            + (f"this machine's built-in speech, held to ElevenLabs' measured first-audio delay ({VOICE_FIRST_AUDIO_S * 1000:.0f} ms)" if local else f"`{settings.eleven_tts_model}`")
-            + ". Times are from the moment the caller stops speaking.",
-            summary_table(ordered),
-            "Where the time goes in the turn (the engine's own marks):",
-            stage_table(ordered),
-        ]
-    )
-    (out_dir / "summary.md").write_text(text + "\n", encoding="utf-8")
+    text = save(out_dir, results, settings, local)
     print("\n" + text)
     print(f"\nRecordings and details: {out_dir}")
     return 0

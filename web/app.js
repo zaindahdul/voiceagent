@@ -304,6 +304,12 @@ function renderLatency() {
 
 function describeMetric(m) {
   const parts = [];
+  if (m.turn_verdict) {
+    // Why she took the caller's turn as finished, and how much silence that needed.
+    const silence = m.turn_silence_ms != null ? " after " + m.turn_silence_ms + " ms of silence" : "";
+    const by = m.turn_ended_by === "words" ? "turn ended on the caller's words" : "turn ended by the transcriber";
+    parts.push(by + silence + " (" + m.turn_why + ")");
+  }
   if (m.llm_first_text_ms != null) parts.push("model wrote first words in " + m.llm_first_text_ms + " ms");
   if (m.voice_first_audio_ms != null) parts.push("voice returned audio in " + m.voice_first_audio_ms + " ms");
   if (m.head_start_ms != null && m.head_start_ms > 20) parts.push("drafted " + m.head_start_ms + " ms before the turn ended");
@@ -454,9 +460,11 @@ class Call {
           this.send({ type: "activity", who: "user", event: "speech_start", paused });
         },
         onVoice: (lastLoud) => this.meter.callerVoice(lastLoud),
-        onEnd: (_t, lastLoud) => {
+        onEnd: (t, lastLoud) => {
           this.meter.callerStopped(lastLoud);
-          this.send({ type: "activity", who: "user", event: "speech_end" });
+          // The detector only calls it over after a stretch of quiet. Say how long, so the
+          // server's silence clock starts at the last sound and not at this message.
+          this.send({ type: "activity", who: "user", event: "speech_end", quiet_ms: Math.max(0, Math.round(t - lastLoud)) });
         },
       },
       { sendAudio: !this.live, chunkMs: 40 },
