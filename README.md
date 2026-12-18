@@ -232,7 +232,7 @@ Test runs are for a local server only: a shared deployment offers none of this.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                               # 246 tests, no keys or network needed
+pytest                               # 248 tests, no keys or network needed
 ```
 
 `tests/test_live.py` drives the GPT-Live control flow against a fake OpenAI client.
