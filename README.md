@@ -227,18 +227,22 @@ caller who hears "one second" followed by six seconds of nothing assumes the lin
 has dropped. `EHR_LATENCY_MS` slows every lookup down so this can be heard, and
 `evals/dead_air.py` measures it at the audio.
 
-Cascade engine, one lookup, caller not known in advance. Times are from the moment the
-caller stops speaking; "before" is the build without this section's changes.
+Cascade engine, one lookup ("when is my next appointment?"). Times are from the
+moment the caller stops speaking; "before" is the build without this section's changes.
 
-| Lookup takes | Longest silence, before | after | First word of the result, before | after |
-|---|---|---|---|---|
-| 2 s | 1.8 s | 1.6 s | 4.5 s | 1.6 s |
-| 6 s | 5.2 s | 1.6 s | 8.6 s | 6.3 s |
-| 12 s | 10.6 s | 1.9 s | 14.3 s | 12.4 s |
-| never answers | 26.9 s and counting | 2.7 s | never | 14.6 s (the offer of a text, call back or retry) |
+| Lookup takes | Longest silence, before | after | First word of the result, before | after | Turn ends, before | after |
+|---|---|---|---|---|---|---|
+| 2 s | 1.8 s | 1.4 s | 4.5 s | 1.4 s | 16.0 s | 10.8 s |
+| 6 s | 5.2 s | 1.7 s | 8.6 s | 5.1 s | 17.9 s | 13.8 s |
+| 12 s | 10.6 s | 1.9 s | 14.3 s | 12.3 s | 25.4 s | 21.8 s |
+| never answers | 26.9 s and counting | 1.9 s | never | 14.8 s (an offer of a text, call back or retry) | not by 30 s | 23.4 s |
+| 6 s, caller's number on file | 5.2 s | 1.5 s | 8.6 s | 1.5 s | 17.9 s | 10.9 s |
+| 12 s, caller's number on file | 10.6 s | 1.6 s | 14.3 s | 1.6 s | 25.4 s | 11.3 s |
+| 12 s, caller asks something else 5 s in | 10.9 s | 1.8 s | 27.4 s | 15.6 s | not by 30 s | 26.2 s |
 
-When the caller's number is on file the record is read as the call connects, and the
-answer starts about 1.5 s after they stop speaking however slow the lookup is.
+In the last row the caller's second question used to wait 7.8 s for the lookup to
+finish before anything could answer it; it is now answered in 1.6 s, and the first
+question is answered as soon as its lookup lands.
 
 What changed, and which engine it applies to:
 
@@ -249,11 +253,13 @@ What changed, and which engine it applies to:
   the call itself ("Let me check our cleaning and checkup openings for Tuesday afternoon").
 - **Check in, briefly, twice at most.** Once a lookup has run 3 s, and in any case
   before the line has been quiet for 2 s, a short line is added ("Still pulling that
-  up."), and a second if it is still not back. They rotate, and they are short on
-  purpose: a result that lands while one is being said has to wait for it to end. In
-  the cascade the engine says them; GPT-Live is handed the line to say. When a result
-  lands on a line that has already been quiet a while, the cascade says "Okay, thank
-  you" to cover the second the model needs to phrase it.
+  up for you."), and a second if it is still not back ("Sorry for the wait, still on
+  it."). The second has a closing half ("Thanks so much for bearing with me.") that
+  is only said when the wait is about to reach the time limit. They rotate, and they
+  are short on purpose: a result that lands while one is being said has to wait for
+  it to end. In the cascade the engine says them; GPT-Live is handed the line to
+  say. When a result lands on a line that has already been quiet a while, the
+  cascade says "Okay, thank you" to cover the second the model needs to phrase it.
 - **The caller can talk during a lookup** (cascade; GPT-Live does this natively). A
   lookup is no longer tied to the reply that asked for it. If the caller speaks, they
   are answered straight away, the model is told the lookup is still running, and its
@@ -280,9 +286,28 @@ What changed, and which engine it applies to:
   results carry a `say` line. For a plain search the model can set `offer_directly`,
   and the engine reads out the best two times and asks which works.
 
-What this does not fix: on GPT-Live the wait is mostly the backend model's own
-replies (about a second each, sometimes several), which no cache shortens. The
-check-ins cover that wait; they do not remove it.
+GPT-Live, the same call over a real voice session (`evals/dead_air_live.py`):
+
+| Lookup takes | Longest silence, before | after | First word of the result, before | after |
+|---|---|---|---|---|
+| 6 s | 5.6 s | 2.3 s | 9.5 s | 9.2 s |
+| 12 s | 12.9 s | 2.4 s | 16.0 s | 15.5 s |
+| never answers | 26.7 s and counting | 2.2 s | never | 15.8 s (the offer) |
+
+Two things about GPT-Live that the numbers hide:
+
+- **It is not under 2 s there.** The voice takes about 1.2 s to start on a line it is
+  handed, and the server learns that it has stopped speaking about half a second
+  late, so a check-in cannot land much sooner than 2.3 s after the last word.
+- **Never hand the voice anything as the result arrives.** On real calls, a check-in
+  that landed at the moment the backend finished was spoken and the result never
+  was. So nothing is handed over while the backend is writing its answer, and if a
+  result does collide with a check-in the server watches what is said next and
+  hands the result over again when it was not spoken.
+
+What none of this fixes: on GPT-Live the wait is the tool plus the backend model's
+own replies either side of it (about a second each, sometimes several), which no
+cache shortens. The check-ins cover that wait; they do not remove it.
 
 ## Trade-offs and what I'd do next
 
@@ -313,7 +338,7 @@ check-ins cover that wait; they do not remove it.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                               # 211 tests, no keys or network needed
+pytest                               # 215 tests, no keys or network needed
 ```
 
 The turn-taking tests (`tests/test_cascade.py`) drive the engine with fake

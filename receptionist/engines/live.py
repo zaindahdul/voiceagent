@@ -46,8 +46,13 @@ from .brain import BrainError, run_tool_loop
 
 _NEW_BUBBLE_GAP_MS = 1800  # silence after which a speaker's captions start a new bubble
 _COMMENTARY_LIMIT = 1600  # characters; appended context is capped at 500 tokens
-# GPT-Live starts speaking about this long after it is handed something to say (measured).
-_SPEAK_LAG_S = 1.2
+# From the voice falling silent to a line handed to it being heard: about half a second to
+# learn that it has stopped, and about 1.2 s for it to start on what it was given (measured).
+_SPEAK_LAG_S = 1.6
+# With the tool results back, the backend's answer is at most about this far off.
+_ANSWER_GRACE_S = 4.0
+# A check-in handed over this close to the result may have landed on top of it.
+_COLLISION_S = 3.0
 _DONE_EVENTS = {"response.completed", "response.incomplete", "response.failed", "response.cancelled"}
 # Hanging up is the voice model's call (it delegates to the backend, which runs end_call), and
 # on real calls it sometimes signs off and then never asks. Once both sides have said goodbye
@@ -90,7 +95,11 @@ class _BackendTurn:
     calls: list[dict] = field(default_factory=list)  # completed function_call items awaiting results
     rounds: int = 0
     text: str = ""
-    timed_out: bool = False  # a tool gave up waiting: the backend is about to say so itself
+    tools_running: int = 0  # batches of tool calls in flight
+    handed_back_at: float = 0.0  # when tool results last went back to the backend
+    said_at: float = 0.0  # when the voice was last handed a check-in, and which
+    said: str = ""
+    gave_up: bool = False  # the voice has been told to stop waiting
 
 
 class LiveCall(CallSession):
@@ -125,6 +134,7 @@ class LiveCall(CallSession):
         self._agent_quiet.set()
         self._agent_spoke = asyncio.Event()
         self._quiet_since = _now()  # when the agent last stopped speaking
+        self._agent_chars = 0  # how much the agent has been transcribed saying
         self.check_ins = CheckIns()
         # Captions
         self._bubbles: dict[str, dict] = {}
@@ -378,6 +388,8 @@ class LiveCall(CallSession):
         line_role, text = self._lines[bubble["index"]]
         self._lines[bubble["index"]] = (line_role, text + delta)
         self._last_role = role
+        if role == "agent":
+            self._agent_chars += len(delta)
         self.log.say("caller" if role == "user" else "agent", delta)
         self.log.write("transcript", role=role, delta=delta, start_ms=start_ms, end_ms=end_ms)
         await self.emit("caption", role=role, id=bubble["id"], text=delta, mode="append")
@@ -435,6 +447,8 @@ class LiveCall(CallSession):
         self._work = max(0, self._work - 1)
         elapsed = round((_now() - turn.started) * 1000) if turn else None
         self.log.write("delegation_done", id=delegation_id, ms=elapsed, result=summary)
+        if turn is not None and summary and not turn.gave_up and _now() - turn.said_at < _COLLISION_S:
+            self._spawn(self._make_sure_it_is_said(summary, turn.said, self._agent_chars))
         self._spawn(self.emit("delegation", id=delegation_id, phase="done", ms=elapsed, result=summary))
         self._rearm()
 
@@ -460,7 +474,7 @@ class LiveCall(CallSession):
         elif kind in _DONE_EVENTS:
             calls, turn.calls = turn.calls, []
             if calls and kind == "response.completed":
-                self._spawn(self._answer_function_calls(calls))
+                self._spawn(self._answer_function_calls(calls, turn))
             else:
                 if kind != "response.completed":
                     await self.note(f"Backend response ended early ({kind}).", "error")
@@ -471,35 +485,44 @@ class LiveCall(CallSession):
 
         GPT-Live acknowledges a delegation by itself, then says nothing until the result
         is back. Past `lookup_checkin_after_s`, and whenever the line has been quiet for
-        `lookup_max_silence_s`, it is given a short check-in to say: twice at most. If the
-        task is still running at `lookup_timeout_s`, it is told to stop waiting and offer
-        the caller a text, a call back or another try.
+        `lookup_max_silence_s`, it is handed a short check-in to say: two at most, the
+        second with a closing half for a wait that runs on. If the task is still running
+        at `lookup_timeout_s`, it is told to stop waiting and offer the caller a text, a
+        call back or another try.
+
+        One thing learned from real calls shapes all of it: anything handed to the voice
+        just as the result arrives makes it say that and then nothing. So nothing is
+        handed over while the backend is writing its answer, and `_work_done` checks
+        that a result which did collide was in fact spoken.
         """
         s = self.settings
         turn = self._turns.get(delegation_id)
         if turn is None:
             return
         first, (second, more) = self.check_ins.start()
-        lines = [first, f"{second} {more}"][: max(0, s.lookup_max_checkins)]
+        lines = [first, second, more][: {0: 0, 1: 1}.get(max(0, s.lookup_max_checkins), 3)]
         spoken = 0
-        while self._turns.get(delegation_id) is turn and not self._closing:
+        while self._turns.get(delegation_id) is turn and not self._closing and not turn.gave_up:
             await asyncio.sleep(0.1)
-            age = _now() - turn.started
-            if s.lookup_timeout_s > 0 and age >= s.lookup_timeout_s:
-                if not turn.timed_out:  # when a tool gave up, the backend reports it; do not say it twice
-                    await self.note(f"A delegated task has run {age:.0f}s: telling the voice to stop waiting.", "error")
-                    await self._send({"type": "session.instructions.append", "delegation_id": None, "content": LIVE_GIVE_UP_INSTRUCTION})
+            now = _now()
+            age = now - turn.started
+            # The tool results are back with the backend, which is writing its answer.
+            answering = turn.tools_running == 0 and turn.handed_back_at > 0 and now - turn.handed_back_at < _ANSWER_GRACE_S
+            if s.lookup_timeout_s > 0 and age >= s.lookup_timeout_s and not (turn.tools_running or answering):
+                # (A tool still running has its own limit, and reports to `_answer_function_calls`.)
+                await self._give_up(turn, f"A delegated task has run {age:.0f}s")
                 return
-            if spoken >= len(lines) or self.agent_speaking or self.user_speaking:
+            if answering or spoken >= len(lines) or self.agent_speaking or self.user_speaking:
                 continue
             # Same rule as the cascade: the first once the lookup has run a few seconds (but
             # not on top of what was just said), either one before the silence gets long.
-            quiet = _now() - max(self._quiet_since, turn.started)
+            quiet = now - max(self._quiet_since, turn.started)
             gap = max(0.3, s.lookup_max_silence_s - _SPEAK_LAG_S)
             if quiet < gap and not (spoken == 0 and age >= s.lookup_checkin_after_s and quiet >= min(1.0, gap)):
                 continue
             self.log.write("check_in", delegation=delegation_id, waited_ms=round(age * 1000), text=lines[spoken])
             self._agent_spoke.clear()
+            turn.said_at, turn.said = _now(), lines[spoken]
             await self._send({"type": "session.instructions.append", "delegation_id": None, "content": live_check_in_instruction(lines[spoken])})
             spoken += 1
             try:  # let it be said before judging the silence again
@@ -507,15 +530,50 @@ class LiveCall(CallSession):
             except asyncio.TimeoutError:
                 self._quiet_since = _now()
 
-    async def _answer_function_calls(self, calls: list[dict]) -> None:
+    async def _give_up(self, turn: _BackendTurn, why: str) -> None:
+        if turn.gave_up or self._closing:
+            return
+        turn.gave_up = True
+        await self.note(f"{why}: telling the voice to stop waiting.", "error")
+        await self._send({"type": "session.instructions.append", "delegation_id": None, "content": LIVE_GIVE_UP_INSTRUCTION})
+
+    async def _make_sure_it_is_said(self, summary: str, line: str, heard: int) -> None:
+        """A check-in was handed to the voice just as the result arrived.
+
+        On real calls GPT-Live then said the check-in and nothing else: the caller never
+        got the answer. So watch what it says next, and if that is no more than the
+        check-in, hand it the result again, this time as something to say.
+        """
+        started = _now()  # `heard` is how much the voice had said when the result arrived
+        while _now() - started < 8.0:
+            await asyncio.sleep(0.1)
+            if self._closing:
+                return
+            if _now() - started >= 2.0 and not self.agent_speaking and _now() - self._quiet_since >= 1.5:
+                break
+        if self._agent_chars - heard > len(line) + 25 or self._work > 0 or self.user_speaking:
+            return  # it went on to say more than the check-in, or the conversation has moved on
+        await self.note("A result arrived on top of a check-in and was not spoken: handing it to the voice again.")
+        await self._send(
+            {"type": "session.commentary.append", "delegation_id": None, "content": ("The lookup has come back. Tell the caller now: " + summary)[:_COMMENTARY_LIMIT]}
+        )
+
+    async def _answer_function_calls(self, calls: list[dict], turn: _BackendTurn | None = None) -> None:
         """Run the tools the backend asked for, return every result, then let it continue."""
         # Lookups asked for together run side by side; anything that changes state runs alone, in order.
         batch = [(str(item.get("name") or ""), self.app.registry.parse_arguments(item.get("arguments"))) for item in calls]
-        outcomes = await self.app.registry.call_batch(batch, self.ctx, runner=self.run_tool)
+        if turn is not None:
+            turn.tools_running += 1
+        try:
+            outcomes = await self.app.registry.call_batch(batch, self.ctx, runner=self.run_tool)
+        finally:
+            if turn is not None:
+                turn.tools_running -= 1
+        if turn is not None and any(outcome.source == "timeout" for outcome in outcomes):
+            # The practice system never answered. Say so now; the backend's note saying the
+            # same is a second or two behind, and the caller has waited long enough.
+            await self._give_up(turn, "The practice system did not answer in time")
         for item, outcome in zip(calls, outcomes):
-            if outcome.source == "timeout":
-                for turn in self._turns.values():
-                    turn.timed_out = True
             await self._send(
                 {
                     "type": "response.item.create",
@@ -523,6 +581,8 @@ class LiveCall(CallSession):
                 }
             )
         await self._send({"type": "response.create"})
+        if turn is not None:
+            turn.handed_back_at = _now()
         if self.ctx.end_call_requested and not self._closing:
             self._spawn(self._hang_up_after_farewell("agent ended the call"))
 

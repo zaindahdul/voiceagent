@@ -129,7 +129,10 @@ async def place_call(case: str, settings, out_dir: Path) -> dict:
     tools = recorder.of("tool")
     done = recorder.of("delegation", phase="done")
     back = tools[0][0] if tools else None
-    after_back = next((start for start, end in spoke if back is not None and end > back + 0.3 and start >= back - 0.2), None)
+    # What the lookup found is said once the delegation is over (or the wait has been called off);
+    # anything said before that, check-ins included, is not the result.
+    settled = [at for at, _ in done] + [at for at, m in recorder.of("event") if "stop waiting" in (m.get("message") or "").lower()]
+    after_back = next((start for start, end in spoke if settled and start >= min(settled) - 0.1), None)
     longest = max(gaps, key=lambda g: g[1]) if gaps else (0.0, 0.0)
 
     def rel(at: float | None) -> float | None:

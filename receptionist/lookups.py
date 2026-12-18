@@ -77,14 +77,14 @@ def acknowledgement(name: str, args: dict | None) -> str:
 # to end, so every extra word here is delay added to some answer. The second has a closing
 # half, said only if the wait is about to reach the time limit.
 CHECK_INS_FIRST = [
-    "Still pulling that up.",
-    "Still looking, one moment.",
-    "Bear with me a moment.",
+    "Still pulling that up for you.",
+    "Still looking, just a moment.",
+    "Bear with me, just a moment.",
 ]
 CHECK_INS_SECOND = [
-    ("Sorry for the wait, still on it.", "Thanks for bearing with me."),
-    ("Thanks for your patience, still looking.", "I appreciate you holding."),
-    ("Sorry, it's still loading.", "Thank you for hanging in there."),
+    ("Sorry for the wait, still on it.", "Thanks so much for bearing with me."),
+    ("Thanks for your patience, still looking.", "I really appreciate you holding."),
+    ("Sorry, it's still loading.", "Thank you for hanging in there with me."),
 ]
 
 # Said the moment a result lands on a line that has been quiet a while. The model still

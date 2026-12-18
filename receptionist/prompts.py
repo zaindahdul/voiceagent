@@ -284,7 +284,7 @@ def live_check_in_instruction(line: str) -> str:
 LIVE_GIVE_UP_INSTRUCTION = (
     "The lookup has taken far longer than it should. Stop waiting on it. Apologize, and offer the caller a choice: "
     "a text or a call back from the front desk with the answer, or trying once more. Do not state or guess any "
-    "result. If a result does arrive afterwards, give it then."
+    "result. If the backend then reports the same thing, do not repeat the offer."
 )
 
 

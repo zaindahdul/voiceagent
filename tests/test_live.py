@@ -316,13 +316,18 @@ async def test_a_long_delegation_is_checked_in_on_twice_and_then_called_off(app,
         assert CHECK_INS_SECOND[0][0] in h.conn.of("session.instructions.append")[1]["content"]
         await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_start"})
         await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_end"})
+        # The second check-in has a closing half for a wait that runs on.
+        await h.until(lambda: len(h.conn.of("session.instructions.append")) >= 3)
+        assert CHECK_INS_SECOND[0][1] in h.conn.of("session.instructions.append")[2]["content"]
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_start"})
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_end"})
         # Still nothing: at the limit the voice is told to stop waiting and offer a way out.
-        await h.until(lambda: len(h.conn.of("session.instructions.append")) >= 3, timeout=3)
+        await h.until(lambda: len(h.conn.of("session.instructions.append")) >= 4, timeout=3)
         sent = [e["content"] for e in h.conn.of("session.instructions.append")]
-        assert len(sent) == 3, "two check-ins, then the offer, and nothing after"
-        assert "Stop waiting" in sent[2] and "text or a call back" in sent[2]
+        assert len(sent) == 4, "two check-ins (the second in two parts), then the offer, and nothing after"
+        assert "Stop waiting" in sent[3] and "text or a call back" in sent[3]
         await asyncio.sleep(0.5)
-        assert len(h.conn.of("session.instructions.append")) == 3
+        assert len(h.conn.of("session.instructions.append")) == 4
 
 
 async def test_a_delegation_that_finishes_promptly_gets_no_check_in(app, channel, browser, settings):
@@ -428,3 +433,65 @@ async def test_the_backend_service_tier_is_opt_in(app, channel, browser, monkeyp
     monkeypatch.setenv("LIVE_BACKEND_TIER", "priority")
     async with Harness(app, channel, browser) as h:
         assert h.openai.created["session"]["delegation"]["responses"]["service_tier"] == "priority"
+
+
+async def test_nothing_is_handed_to_the_voice_while_the_backend_is_writing_its_answer(app, channel, browser, settings):
+    settings.lookup_checkin_after_s, settings.lookup_max_silence_s, settings.lookup_timeout_s = 0.1, 0.8, 0.6
+    async with Harness(app, channel, browser) as h:
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 0})
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_start"})  # the voice is acknowledging
+        h.backend_event("d1", {"type": "response.created"}, "ev2")
+        h.backend_event("d1", h.function_call("c1", "find_patient", last_name="Chen", date_of_birth="1988-03-14"), "ev3")
+        h.backend_event("d1", {"type": "response.completed"}, "ev4")
+        await h.until(lambda: h.conn.of("response.create"))
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_end"})
+        # The results are back with the backend. A check-in now, or the time limit, would land on its answer.
+        await asyncio.sleep(1.0)
+        assert not h.conn.of("session.instructions.append")
+
+
+async def test_a_result_that_collided_with_a_check_in_is_handed_over_again_if_it_was_not_said(app, channel, browser, settings):
+    settings.lookup_checkin_after_s, settings.lookup_max_silence_s = 0.1, 0.8
+    async with Harness(app, channel, browser) as h:
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 0})
+        await h.until(lambda: len(h.conn.of("session.instructions.append")) >= 1)
+        # The result lands at that very moment, and the voice says only the check-in.
+        h.backend_event("d1", {"type": "response.created"}, "ev2")
+        h.backend_event("d1", {"type": "response.output_text.done", "text": "Sarah is verified; her cleaning is Tuesday at ten."}, "ev3")
+        h.backend_event("d1", {"type": "response.completed"}, "ev4")
+        h.conn.push({"type": "session.output_transcript.delta", "event_id": "t1", "delta": " Still pulling that up for you.", "start_ms": 100, "end_ms": 900})
+        await h.until(lambda: h.conn.of("session.commentary.append"), timeout=5)
+        again = h.conn.of("session.commentary.append")[0]
+        assert again["delegation_id"] is None and "her cleaning is Tuesday at ten" in again["content"]
+
+
+async def test_a_result_that_was_said_is_not_repeated(app, channel, browser, settings):
+    settings.lookup_checkin_after_s, settings.lookup_max_silence_s = 0.1, 0.8
+    async with Harness(app, channel, browser) as h:
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 0})
+        await h.until(lambda: len(h.conn.of("session.instructions.append")) >= 1)
+        h.backend_event("d1", {"type": "response.created"}, "ev2")
+        h.backend_event("d1", {"type": "response.output_text.done", "text": "Sarah is verified; her cleaning is Tuesday at ten."}, "ev3")
+        h.backend_event("d1", {"type": "response.completed"}, "ev4")
+        h.conn.push({"type": "session.output_transcript.delta", "event_id": "t1", "delta": " Still pulling that up for you.", "start_ms": 100, "end_ms": 900})
+        h.conn.push({"type": "session.output_transcript.delta", "event_id": "t2", "delta": " Okay Sarah, you're verified, and your cleaning is on Tuesday at ten with Jenna.", "start_ms": 1000, "end_ms": 4000})
+        await asyncio.sleep(3.0)
+        assert not h.conn.of("session.commentary.append")
+
+
+async def test_a_lookup_that_times_out_is_called_off_at_once_and_only_once(app, channel, browser, settings):
+    app.registry.latency_ms, app.registry.timeout_s = 5000, 0.3
+    settings.lookup_timeout_s = 0.3
+    async with Harness(app, channel, browser) as h:
+        h.conn.push({"type": "session.delegation.created", "event_id": "ev1", "delegation": {"id": "d1", "target": "responses"}, "offset_ms": 0})
+        await h.call.on_client_json({"type": "activity", "who": "agent", "event": "audio_start"})
+        h.backend_event("d1", {"type": "response.created"}, "ev2")
+        h.backend_event("d1", h.function_call("c1", "find_patient", last_name="Chen", date_of_birth="1988-03-14"), "ev3")
+        h.backend_event("d1", {"type": "response.completed"}, "ev4")
+        await h.until(lambda: h.conn.of("response.create"), timeout=3)
+        offers = [e for e in h.conn.of("session.instructions.append") if "Stop waiting" in e["content"]]
+        assert len(offers) == 1, "said once, when the practice system gave up, not again at the delegation's own limit"
+        output = json.loads(h.conn.of("response.item.create")[0]["item"]["output"])
+        assert output["error"] == "lookup_timed_out"
+        await asyncio.sleep(0.5)
+        assert len([e for e in h.conn.of("session.instructions.append") if "Stop waiting" in e["content"]]) == 1
